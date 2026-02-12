@@ -56,8 +56,25 @@ enum PciCapabilityType {
     Isr = 3,
     Device = 4,
     Pci = 5,
+    // Vhost-guest device auxiliary notifications
+    DeviceAuxiliaryNotification = 6,
+    // Vhost-guest driver auxiliary notifications
+    DriverAuxiliaryNotification = 7,
+    // Shared memory
     SharedMemory = 8,
 }
+
+/// Maximum number of device auxiliary notifications.  The only planned user
+/// (vhost-guest) cannot support more than 256 queues due to protocol limitations.
+/// Each of them requires 2 device auxiliary notifications, and one more device
+/// auxiliary notification is needed to inform the frontend of changes to the
+/// migration log.
+pub const MAX_DEVICE_AUXILIARY_NOTIFICATIONS: u16 = 2 * MAX_DRIVER_AUXILIARY_NOTIFICATIONS + 1;
+
+/// Maximum number of driver auxiliary notifications.  The only planned user
+/// (vhost-guest) cannot support more than 256 queues due to protocol limitations.
+/// Each of them requires 1 driver auxiliary notification.
+pub const MAX_DRIVER_AUXILIARY_NOTIFICATIONS: u16 = 256;
 
 // This offset represents the 2 bytes omitted from the VirtioPciCap structure
 // as they are already handled through add_capability(). These 2 bytes are the
@@ -274,8 +291,9 @@ const DEVICE_CONFIG_BAR_OFFSET: u64 = next_bar_addr(ISR_CONFIG_BAR_OFFSET, ISR_C
 const DEVICE_CONFIG_SIZE: u64 = 0x1000;
 const NOTIFICATION_BAR_OFFSET: u64 = next_bar_addr(DEVICE_CONFIG_BAR_OFFSET, DEVICE_CONFIG_SIZE);
 const NOTIFICATION_SIZE: u64 = MAX_QUEUES as u64 * NOTIFY_OFF_MULTIPLIER as u64;
+// This must not change.  Changing it breaks migration, as this address is not stored
+// in snapshots.
 const MSIX_TABLE_BAR_OFFSET: u64 = next_bar_addr(NOTIFICATION_BAR_OFFSET, NOTIFICATION_SIZE);
-
 // The size is 256KiB because the table can hold up to 2048 entries, with each
 // entry being 128 bits (4 DWORDS).
 const MSIX_TABLE_SIZE: u64 = 0x40000;
@@ -283,10 +301,33 @@ const MSIX_PBA_BAR_OFFSET: u64 = next_bar_addr(MSIX_TABLE_BAR_OFFSET, MSIX_TABLE
 // The size is 2KiB because the Pending Bit Array has one bit per vector and it
 // can support up to 2048 vectors.
 const MSIX_PBA_SIZE: u64 = 0x800;
-// The BAR size must be a power of 2.
-const CAPABILITY_BAR_SIZE: u64 = (MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE).next_power_of_two();
+
 pub const VIRTIO_CONFIG_BAR_INDEX: usize = 0;
 pub const VIRTIO_SHM_BAR_INDEX: usize = 2;
+
+// Make this 64K aligned so that the device auxiliary notifications
+// can be directly exposed to userspace.  These are always safe
+// for userspace to write to via MMIO.
+const DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET: u64 =
+    next_bar_addr(MSIX_PBA_BAR_OFFSET, MSIX_PBA_SIZE);
+const DRIVER_AUXILIARY_NOTIFICATION_SIZE: u64 = 4;
+
+// Make this 64K aligned again so that the device auxiliary notifications
+// can be directly exposed to userspace.  These are always safe for userspace
+// to write to via MMIO.
+const DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET: u64 = next_bar_addr_align(
+    DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET,
+    DRIVER_AUXILIARY_NOTIFICATION_SIZE,
+    1u64 << 16,
+);
+const DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER: u32 = NOTIFY_OFF_MULTIPLIER;
+const DEVICE_AUXILIARY_NOTIFICATION_SIZE: u64 =
+    MAX_DEVICE_AUXILIARY_NOTIFICATIONS as u64 * DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER as u64;
+
+// The BAR size must be a power of 2.
+const CAPABILITY_BAR_SIZE: u64 = (DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET
+    + DEVICE_AUXILIARY_NOTIFICATION_SIZE)
+    .next_power_of_two();
 
 const NOTIFY_OFF_MULTIPLIER: u32 = 4; // A dword per notification address.
 
@@ -360,7 +401,12 @@ impl VirtioPciDeviceActivator {
 pub enum VirtioPciDeviceError {
     #[error("Failed creating VirtioPciDevice")]
     CreateVirtioPciDevice(#[source] anyhow::Error),
+    #[error("Too many device auxiliary notifications: {0} (limit 513)")]
+    TooManyDeviceAuxiliaryNotifications(u16),
+    #[error("Too many MSI-X interrupts: {0} (limit 2048)")]
+    TooManyInterrupts(u16),
 }
+
 pub(super) type Result<T> = result::Result<T, VirtioPciDeviceError>;
 
 pub struct VirtioPciDevice {
@@ -395,6 +441,15 @@ pub struct VirtioPciDevice {
 
     // Whether to use 64-bit bar location or 32-bit
     use_64bit_bar: bool,
+
+    // Number of device auxiliary notifications
+    num_device_auxiliary_notifications: u16,
+
+    // Selected driver auxiliary notification
+    driver_auxiliary_notification_select: u16,
+
+    // Driver auxiliary notification events
+    device_auxiliary_notification_evts: Vec<EventFd>,
 
     // Add a dedicated structure to hold information about the very specific
     // virtio-pci capability VIRTIO_PCI_CAP_PCI_CFG. This is needed to support
@@ -434,6 +489,25 @@ impl VirtioPciDevice {
     ) -> Result<Self> {
         let mut locked_device = device.lock().unwrap();
         let mut queue_evts = Vec::new();
+        let device_auxiliary_notification_evts = Vec::new();
+        let num_device_auxiliary_notifications = locked_device.max_device_auxiliary_notifications();
+        let num_driver_aux_notifications =
+            usize::from(locked_device.max_driver_auxiliary_notifications());
+        if num_device_auxiliary_notifications > MAX_DEVICE_AUXILIARY_NOTIFICATIONS {
+            return Err(VirtioPciDeviceError::TooManyDeviceAuxiliaryNotifications(
+                num_device_auxiliary_notifications,
+            ));
+        }
+        // Number of MSIs that are *not* the configuration change interrupt.
+        let max_dev_aux_notifications =
+            usize::from(locked_device.max_device_auxiliary_notifications());
+        let queue_msis = locked_device.queue_max_sizes().len();
+        if queue_msis > (NOTIFICATION_SIZE / u64::from(NOTIFY_OFF_MULTIPLIER)) as usize {
+            return Err(VirtioPciDeviceError::TooManyDeviceAuxiliaryNotifications(
+                num_device_auxiliary_notifications,
+            ));
+        }
+
         for _ in locked_device.queue_max_sizes().iter() {
             queue_evts.push(
                 EventFd::new(EFD_NONBLOCK)
@@ -441,8 +515,19 @@ impl VirtioPciDevice {
                     .map_err(VirtioPciDeviceError::CreateVirtioPciDevice)?,
             );
         }
-        let num_queues = locked_device.queue_max_sizes().len() as u16;
 
+        let max_supported_dev_aux_notifications = (DEVICE_AUXILIARY_NOTIFICATION_SIZE
+            / u64::from(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER))
+            as usize;
+        if max_dev_aux_notifications > max_supported_dev_aux_notifications {
+            warn!(
+                "Got {max_dev_aux_notifications} device auxiliary notifications, \
+                 but limit is {max_supported_dev_aux_notifications}",
+            );
+            return Err(VirtioPciDeviceError::TooManyDeviceAuxiliaryNotifications(
+                num_device_auxiliary_notifications,
+            ));
+        }
         if let Some(access_platform) = access_platform {
             locked_device.set_access_platform(Arc::clone(access_platform));
         }
@@ -456,9 +541,10 @@ impl VirtioPciDevice {
         let pci_device_id = VIRTIO_PCI_DEVICE_ID_BASE + locked_device.device_type() as u16;
 
         // Allows support for one MSI-X vector per interrupt needed by the device.
-        // It also adds 1 as we need to take into account the dedicated vector to notify
-        // about a virtio config change.
-        let msix_num = (locked_device.queue_max_sizes().len() + 1) as u16;
+        let msix_num = locked_device.min_interupts();
+        if msix_num > 2048 {
+            return Err(VirtioPciDeviceError::TooManyInterrupts(msix_num));
+        }
 
         let interrupt_source_group = interrupt_manager
             .create_group(MsiIrqGroupConfig {
@@ -532,7 +618,8 @@ impl VirtioPciDevice {
                     driver_features: 0,
                     queue_select: 0,
                     msix_config: VIRTQ_MSI_NO_VECTOR,
-                    msix_queues: vec![VIRTQ_MSI_NO_VECTOR; num_queues as usize],
+                    msix_queues: vec![VIRTQ_MSI_NO_VECTOR; queue_msis],
+                    msix_drv_auxiliary: vec![VIRTQ_MSI_NO_VECTOR; num_driver_aux_notifications],
                 },
                 Arc::clone(&device),
             )
@@ -594,6 +681,7 @@ impl VirtioPciDevice {
             Arc::clone(&common_config.config_changed),
             Arc::clone(&interrupt_status),
             Arc::clone(&common_config.msix_queues),
+            common_config.msix_drv_auxiliary.clone(),
             Arc::clone(&interrupt_source_group),
         ));
 
@@ -616,6 +704,9 @@ impl VirtioPciDevice {
             dma_handler,
             pending_activations,
             bdf,
+            num_device_auxiliary_notifications,
+            driver_auxiliary_notification_select: 0,
+            device_auxiliary_notification_evts,
         };
 
         // In case of a restore, we can activate the device, as we know at
@@ -658,6 +749,9 @@ impl VirtioPciDevice {
     /// Gets the list of queue events that must be triggered whenever the VM writes to
     /// `virtio::NOTIFY_REG_OFFSET` past the MMIO base. Each event must be triggered when the
     /// value being written equals the index of the event in this list.
+    ///
+    /// This is only useful for tests as it omits device auxiliary notification events.
+    #[cfg(test)]
     fn queue_evts(&self) -> &[EventFd] {
         self.queue_evts.as_slice()
     }
@@ -741,6 +835,30 @@ impl VirtioPciDevice {
             .add_capability(&msix_cap)
             .map_err(PciDeviceError::CapabilitiesSetup)?;
 
+        if self.num_device_auxiliary_notifications > 0 {
+            let device_auxiliary_notification_cap = VirtioPciNotifyCap::new(
+                PciCapabilityType::DeviceAuxiliaryNotification,
+                VIRTIO_CONFIG_BAR_INDEX as u8,
+                DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET as u32,
+                DEVICE_AUXILIARY_NOTIFICATION_SIZE as u32,
+                Le32::from(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER),
+            );
+            self.configuration
+                .add_capability(&device_auxiliary_notification_cap)
+                .map_err(PciDeviceError::CapabilitiesSetup)?;
+        }
+
+        if self.num_device_auxiliary_notifications > 0 {
+            let driver_auxiliary_notification_cap = VirtioPciCap::new(
+                PciCapabilityType::DriverAuxiliaryNotification,
+                VIRTIO_CONFIG_BAR_INDEX as u8,
+                DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET as u32,
+                DRIVER_AUXILIARY_NOTIFICATION_SIZE as u32,
+            );
+            self.configuration
+                .add_capability(&driver_auxiliary_notification_cap)
+                .map_err(PciDeviceError::CapabilitiesSetup)?;
+        }
         Ok(())
     }
 
@@ -892,6 +1010,7 @@ pub(super) struct VirtioInterruptMsix {
     config_changed: Arc<AtomicBool>,
     interrupt_status: Arc<AtomicUsize>,
     queues_vectors: Arc<Mutex<Vec<u16>>>,
+    drv_aux_notification_vectors: Option<Arc<Mutex<Vec<u16>>>>,
     interrupt_source_group: Arc<dyn InterruptSourceGroup>,
     msix_table_size: usize,
 }
@@ -903,6 +1022,7 @@ impl VirtioInterruptMsix {
         config_changed: Arc<AtomicBool>,
         interrupt_status: Arc<AtomicUsize>,
         queues_vectors: Arc<Mutex<Vec<u16>>>,
+        drv_aux_notification_vectors: Option<Arc<Mutex<Vec<u16>>>>,
         interrupt_source_group: Arc<dyn InterruptSourceGroup>,
     ) -> Self {
         let msix_table_size = msix_config.lock().unwrap().table_entries.len();
@@ -912,6 +1032,7 @@ impl VirtioInterruptMsix {
             config_changed,
             interrupt_status,
             queues_vectors,
+            drv_aux_notification_vectors,
             interrupt_source_group,
             msix_table_size,
         }
@@ -920,18 +1041,23 @@ impl VirtioInterruptMsix {
 
 impl VirtioInterrupt for VirtioInterruptMsix {
     fn trigger(&self, int_type: VirtioInterruptType) -> io::Result<()> {
-        if matches!(int_type, VirtioInterruptType::Config) {
-            self.config_changed.store(true, Ordering::Release);
-            // The spec requires this bit to be set even with MSI-X.
-            self.interrupt_status
-                .fetch_or(ISR_STATUS_CONFIG_BIT, Ordering::AcqRel);
-        }
-
         let vector = match int_type {
-            VirtioInterruptType::Config => self.config_vector.load(Ordering::Acquire),
+            VirtioInterruptType::Config => {
+                self.config_changed.store(true, Ordering::Release);
+                // The spec requires this bit to be set even with MSI-X.
+                self.interrupt_status
+                    .fetch_or(ISR_STATUS_CONFIG_BIT, Ordering::AcqRel);
+                self.config_vector.load(Ordering::Acquire)
+            }
             VirtioInterruptType::Queue(queue_index) => {
                 self.queues_vectors.lock().unwrap()[queue_index as usize]
             }
+            VirtioInterruptType::DrvAuxNotification(notification_index) => self
+                .drv_aux_notification_vectors
+                .as_ref()
+                .expect("aux notifications always configured before being triggered")
+                .lock()
+                .unwrap()[notification_index as usize],
         };
 
         if vector == VIRTQ_MSI_NO_VECTOR {
@@ -965,6 +1091,12 @@ impl VirtioInterrupt for VirtioInterruptMsix {
             VirtioInterruptType::Queue(queue_index) => {
                 self.queues_vectors.lock().unwrap()[queue_index as usize]
             }
+            VirtioInterruptType::DrvAuxNotification(notification_index) => self
+                .drv_aux_notification_vectors
+                .as_ref()
+                .expect("aux notifications always configured before being triggered")
+                .lock()
+                .unwrap()[notification_index as usize],
         };
 
         if vector == VIRTQ_MSI_NO_VECTOR {
@@ -979,6 +1111,16 @@ impl VirtioInterrupt for VirtioInterruptMsix {
         self.interrupt_source_group
             .notifier(vector as InterruptIndex)
     }
+}
+
+pub fn device_auxiliary_notification_addr(base_addr: u64, dev_aux_notification: u16) -> u64 {
+    base_addr
+        .checked_add(
+            u64::from(dev_aux_notification)
+                * u64::from(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER)
+                + DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET,
+        )
+        .expect("address goes past end of address space")
 }
 
 impl PciDevice for VirtioPciDevice {
@@ -1129,14 +1271,23 @@ impl PciDevice for VirtioPciDevice {
             return Vec::new();
         }
         let notify_base = base + NOTIFICATION_BAR_OFFSET;
-        self.queue_evts()
-            .iter()
-            .enumerate()
-            .map(|(i, event)| {
+        let filter = |v: u32| {
+            move |(i, event)| {
                 (
                     event,
-                    IoEventAddress::Mmio(notify_base + i as u64 * u64::from(NOTIFY_OFF_MULTIPLIER)),
+                    IoEventAddress::Mmio(notify_base + i as u64 * u64::from(v)),
                 )
+            }
+        };
+        self.queue_evts
+            .iter()
+            .enumerate()
+            .map(filter(NOTIFY_OFF_MULTIPLIER))
+            .chain({
+                self.device_auxiliary_notification_evts
+                    .iter()
+                    .enumerate()
+                    .map(filter(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER))
             })
             .collect()
     }
@@ -1189,6 +1340,60 @@ impl PciDevice for VirtioPciDevice {
             {
                 // Handled with ioeventfds.
             }
+            o if (DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                ..DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                    + DRIVER_AUXILIARY_NOTIFICATION_SIZE)
+                .contains(&o) =>
+            {
+                let Some(aux) = self.common_config.msix_drv_auxiliary.as_ref() else {
+                    debug!("no driver auxiliary notifications");
+                    data.fill(0xFF);
+                    return;
+                };
+                let cb = || {
+                    aux.lock()
+                        .unwrap()
+                        .get(usize::from(self.driver_auxiliary_notification_select))
+                        .copied()
+                        .unwrap_or(VIRTQ_MSI_NO_VECTOR)
+                };
+                match data.len() {
+                    1 => match o - DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET {
+                        0 => data[0] = self.driver_auxiliary_notification_select as u8,
+                        1 => data[0] = (self.driver_auxiliary_notification_select >> 8) as u8,
+                        2 => data[0] = cb() as u8,
+                        3 => data[0] = (cb() >> 8) as u8,
+                        _ => data.fill(0xFF),
+                    },
+                    2 => match o - DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET {
+                        0 => {
+                            data[0] = self.driver_auxiliary_notification_select as u8;
+                            data[1] = (self.driver_auxiliary_notification_select >> 8) as u8;
+                        }
+                        2 => {
+                            let selected = cb();
+                            data[0] = selected as u8;
+                            data[1] = (selected >> 8) as u8;
+                        }
+                        _ => data.fill(0xFF),
+                    },
+                    4 if o == DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET => {
+                        let selected = cb();
+                        data[0] = self.driver_auxiliary_notification_select as u8;
+                        data[1] = (self.driver_auxiliary_notification_select >> 8) as u8;
+                        data[2] = selected as u8;
+                        data[3] = (selected >> 8) as u8;
+                    }
+                    _ => data.fill(0xFF),
+                }
+            }
+            o if (DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                ..DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                    + DEVICE_AUXILIARY_NOTIFICATION_SIZE)
+                .contains(&o) =>
+            {
+                // Handled with ioeventfds.
+            }
             o if (MSIX_TABLE_BAR_OFFSET..MSIX_TABLE_BAR_OFFSET + MSIX_TABLE_SIZE).contains(&o) => {
                 self.msix_config
                     .lock()
@@ -1226,6 +1431,29 @@ impl PciDevice for VirtioPciDevice {
                 let mut device = self.device.lock().unwrap();
                 device.write_config(o - DEVICE_CONFIG_BAR_OFFSET, data);
             }
+            o if (DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                ..DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                    + DRIVER_AUXILIARY_NOTIFICATION_SIZE)
+                .contains(&o) =>
+            {
+                let o = (o - DRIVER_AUXILIARY_NOTIFICATION_BAR_OFFSET) as usize;
+                if matches!((o, data.len()), (0, 2 | 4)) {
+                    self.driver_auxiliary_notification_select =
+                        u16::from(data[0]) | u16::from(data[1]) << 8;
+                }
+                if matches!((o, data.len()), (2, 2) | (0, 4)) {
+                    let value = u16::from(data[2 - o]) | u16::from(data[3 - o]) << 8;
+                    // Only values in the MSI-X table can be used.
+                    self.common_config.set_drv_aux_notification_msix(
+                        self.driver_auxiliary_notification_select,
+                        if value < self.msix_num {
+                            value
+                        } else {
+                            VIRTQ_MSI_NO_VECTOR
+                        },
+                    );
+                }
+            }
             o if (NOTIFICATION_BAR_OFFSET..NOTIFICATION_BAR_OFFSET + NOTIFICATION_SIZE)
                 .contains(&o) =>
             {
@@ -1249,6 +1477,39 @@ impl PciDevice for VirtioPciDevice {
                     event.write(1).ok();
                 } else {
                     debug!("Notification BAR write matched no queue: offset = 0x{o:x}");
+                }
+            }
+            o if (DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                ..DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET
+                    + DEVICE_AUXILIARY_NOTIFICATION_SIZE)
+                .contains(&o) =>
+            {
+                // A queue notification (doorbell) is normally delivered to the device through an
+                // ioeventfd registered on the notify address, so a plain MMIO write to the notify
+                // register never reaches this function.
+                //
+                // It *does* reach here when the driver rings the doorbell through the
+                // VIRTIO_PCI_CAP_PCI_CFG window (write_cap_pci_cfg -> write_bar) instead of
+                // through a mapped BAR, or on backends that deliver the write to the VMM (e.g.
+                // SEV-SNP).
+                //
+                // In those cases we must signal the matching queue eventfd ourselves. The virtio
+                // spec explicitly allows driving the device purely through the PCI_CFG window, so
+                // honour a doorbell that arrives this way.
+                let notify_offset = o - DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET;
+                let queue_idx = (notify_offset
+                    / u64::from(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER))
+                    as usize;
+                if notify_offset
+                    .is_multiple_of(u64::from(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER))
+                    && let Some(event) = self.device_auxiliary_notification_evts.get(queue_idx)
+                {
+                    event.write(1).ok();
+                } else {
+                    debug!(
+                        "Device auxiliary notification BAR write matched \
+                         no device auxiliary notification: offset = 0x{o:x}"
+                    );
                 }
             }
             o if (MSIX_TABLE_BAR_OFFSET..MSIX_TABLE_BAR_OFFSET + MSIX_TABLE_SIZE).contains(&o) => {
@@ -1291,6 +1552,7 @@ impl PciDevice for VirtioPciDevice {
             // Reset queue readiness, the common configuration and ISR status
             self.queues.iter_mut().for_each(Queue::reset);
             self.common_config.reset();
+            self.driver_auxiliary_notification_select = 0;
             self.interrupt_status.store(0, Ordering::Release);
         }
 
@@ -1404,6 +1666,7 @@ mod tests {
             config_changed,
             interrupt_status,
             queues_vectors,
+            None,
             isg,
         )
     }

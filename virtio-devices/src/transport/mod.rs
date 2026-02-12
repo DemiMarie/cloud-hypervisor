@@ -6,6 +6,7 @@ mod pci_common_config;
 mod pci_device;
 pub use pci_common_config::{VIRTIO_PCI_COMMON_CONFIG_ID, VirtioPciCommonConfig};
 pub use pci_device::{
+    MAX_DEVICE_AUXILIARY_NOTIFICATIONS, MAX_DRIVER_AUXILIARY_NOTIFICATIONS,
     VIRTIO_CONFIG_BAR_INDEX, VIRTIO_SHM_BAR_INDEX, VirtioPciDevice, VirtioPciDeviceActivator,
-    VirtioPciDeviceError,
+    VirtioPciDeviceError, device_auxiliary_notification_addr,
 };
