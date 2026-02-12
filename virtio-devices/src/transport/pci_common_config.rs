@@ -34,6 +34,7 @@ pub struct VirtioPciCommonConfigState {
     pub queue_select: u16,
     pub msix_config: u16,
     pub msix_queues: Vec<u16>,
+    pub msix_drv_auxiliary: Vec<u16>,
 }
 
 /* The standard layout for the ring is a continuous chunk of memory which looks
@@ -144,6 +145,7 @@ pub struct VirtioPciCommonConfig {
     pub queue_select: u16,
     pub msix_config: Arc<AtomicU16>,
     pub msix_queues: Arc<Mutex<Vec<u16>>>,
+    pub msix_drv_auxiliary: Option<Arc<Mutex<Vec<u16>>>>,
 }
 
 impl VirtioPciCommonConfig {
@@ -159,6 +161,11 @@ impl VirtioPciCommonConfig {
             queue_select: state.queue_select,
             msix_config: Arc::new(AtomicU16::new(state.msix_config)),
             msix_queues: Arc::new(Mutex::new(state.msix_queues)),
+            msix_drv_auxiliary: if state.msix_drv_auxiliary.is_empty() {
+                None
+            } else {
+                Some(Arc::new(Mutex::new(state.msix_drv_auxiliary)))
+            },
         }
     }
 
@@ -183,6 +190,11 @@ impl VirtioPciCommonConfig {
             queue_select: self.queue_select,
             msix_config: self.msix_config.load(Ordering::Acquire),
             msix_queues: self.msix_queues.lock().unwrap().clone(),
+            msix_drv_auxiliary: self
+                .msix_drv_auxiliary
+                .as_ref()
+                .map(|v| v.lock().unwrap().clone())
+                .unwrap_or(vec![]),
         }
     }
 
@@ -199,6 +211,9 @@ impl VirtioPciCommonConfig {
         self.msix_config
             .store(VIRTQ_MSI_NO_VECTOR, Ordering::Release);
         self.msix_queues.lock().unwrap().fill(VIRTQ_MSI_NO_VECTOR);
+        if let Some(vectors) = &self.msix_drv_auxiliary {
+            vectors.lock().unwrap().fill(VIRTQ_MSI_NO_VECTOR);
+        }
     }
 
     pub fn read(&mut self, offset: u64, data: &mut [u8], queues: &[Queue]) {
@@ -485,6 +500,14 @@ impl VirtioPciCommonConfig {
             f(queue);
         }
     }
+
+    pub(crate) fn set_drv_aux_notification_msix(&self, index: u16, value: u16) {
+        if let Some(entry) = self.msix_drv_auxiliary.as_ref()
+            && let Some(entry) = entry.lock().unwrap().get_mut(usize::from(index))
+        {
+            *entry = value;
+        }
+    }
 }
 
 impl Pausable for VirtioPciCommonConfig {}
@@ -544,6 +567,7 @@ mod tests {
             queue_select: 0xff,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 3])),
+            msix_drv_auxiliary: None,
         };
 
         let mut queues = Vec::new();
@@ -598,6 +622,7 @@ mod tests {
             queue_select: 0,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 1])),
+            msix_drv_auxiliary: None,
         };
 
         let mut queues = vec![Queue::new(256).unwrap()];
@@ -628,6 +653,7 @@ mod tests {
             queue_select: 7,
             msix_config: Arc::new(AtomicU16::new(3)),
             msix_queues: Arc::new(Mutex::new(vec![1, 2, 3])),
+            msix_drv_auxiliary: Some(Arc::new(Mutex::new(vec![4, 5]))),
         };
 
         regs.reset();
@@ -649,6 +675,10 @@ mod tests {
                 .iter()
                 .all(|v| *v == VIRTQ_MSI_NO_VECTOR)
         );
+        assert_eq!(
+            *regs.msix_drv_auxiliary.unwrap().lock().unwrap(),
+            [VIRTQ_MSI_NO_VECTOR; 2]
+        );
     }
 
     fn make_regs(config_generation: u8) -> VirtioPciCommonConfig {
@@ -664,6 +694,7 @@ mod tests {
             queue_select: 0,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 1])),
+            msix_drv_auxiliary: None,
         }
     }
 
