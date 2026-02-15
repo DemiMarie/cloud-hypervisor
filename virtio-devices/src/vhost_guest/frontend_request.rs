@@ -107,14 +107,14 @@ pub enum MigrationFd {
 }
 
 struct FrontendRequestQueuePairInternals {
-    mapping: Mapping,
+    mapping: Arc<Mutex<Mapping>>,
     ioeventfds: Arc<Mutex<IoEventFds>>,
     queues: u8,
     seen_log_mapping: Option<(u64, u64)>,
     seen_backend_req_socket: bool,
     checker: eventfd_checker::EventfdChecker,
     gpa_addresses: bool,
-    vm: Box<dyn VM>,
+    vm: super::InternalVM,
 }
 
 #[repr(C, packed)]
@@ -199,10 +199,12 @@ impl FrontendRequestQueuePairInternals {
             )
         };
         // Reset the mapping
-        self.mapping.reset()?;
+        self.mapping.lock().unwrap().reset()?;
         for (region, file) in ctx.iter_mut().zip(fd.iter_mut()) {
             region.user_addr = self
                 .mapping
+                .lock()
+                .unwrap()
                 .map_region(*region, file.take().unwrap(), false)?
                 .0;
         }
@@ -374,17 +376,21 @@ impl FrontendRequestQueuePairInternals {
                     read_bytevalued(buf).ok_or(Error::InvalidMessage)?;
                 let new_user_addr = self
                     .mapping
+                    .lock()
+                    .unwrap()
                     .translate_user(region.region.user_addr, region.region.memory_size)
                     .map_err(|()| Error::InvalidParam)?;
                 if new_user_addr
                     != self
                         .mapping
+                        .lock()
+                        .unwrap()
                         .translate_guest(region.region.guest_phys_addr, region.region.memory_size)
                         .map_err(|()| Error::InvalidParam)?
                 {
                     return Err(Error::InvalidParam);
                 }
-                self.mapping.unmap_region(&region.region)?;
+                self.mapping.lock().unwrap().unmap_region(&region.region)?;
                 region.region.user_addr = new_user_addr;
                 buf.copy_from_slice(region.as_slice());
                 Ok(())
@@ -471,9 +477,14 @@ impl FrontendRequestQueuePairInternals {
                 user_addr: u64::MAX,
                 mmap_offset,
             };
-            self.mapping.unmap_region(&region)?;
+            self.mapping.lock().unwrap().unmap_region(&region)?;
         }
-        raw_region.mmap_offset = self.mapping.map_region(region, file, true)?.0;
+        raw_region.mmap_offset = self
+            .mapping
+            .lock()
+            .unwrap()
+            .map_region(region, file, true)?
+            .0;
         self.seen_log_mapping = Some((raw_region.mmap_size, raw_region.mmap_offset));
         buf.copy_from_slice(raw_region.as_slice());
         Ok(())
@@ -486,7 +497,12 @@ impl FrontendRequestQueuePairInternals {
         let file = fd[0].take().unwrap();
         let region: VhostUserSingleMemoryRegion =
             read_bytevalued(buf).ok_or(Error::InvalidMessage)?;
-        let offset: u64 = self.mapping.map_region(*region, file, false)?.0;
+        let offset: u64 = self
+            .mapping
+            .lock()
+            .unwrap()
+            .map_region(*region, file, false)?
+            .0;
         const _: () = assert!(size_of::<VhostUserSingleMemoryRegion>() > 4 * size_of::<u64>());
         // SAFETY: buffer is checked to be 40 bytes above.
         // FIXME: use safe code
@@ -527,7 +543,7 @@ impl FrontendRequestQueuePairInternals {
     }
 
     fn reset(&mut self) -> Result<(), vhost_user::Error> {
-        self.mapping.reset()
+        self.mapping.lock().unwrap().reset()
     }
 
     fn set_vring_addr(&self, buf: &mut [u8], fd: &mut [Option<OwnedFd>]) -> Result<(), Error> {
@@ -540,9 +556,9 @@ impl FrontendRequestQueuePairInternals {
         };
         let cb = |p: u64| -> Result<u64, Error> {
             let p = if self.gpa_addresses {
-                self.mapping.translate_guest(p, 1)
+                self.mapping.lock().unwrap().translate_guest(p, 1)
             } else {
-                self.mapping.translate_user(p, 1)
+                self.mapping.lock().unwrap().translate_user(p, 1)
             }
             .map_err(|()| Error::InvalidMessage)?;
             Ok(p)
@@ -602,12 +618,12 @@ impl FrontendRequestQueuePair {
         Ok(())
     }
 
-    pub fn new(
+    pub(super) fn new(
         queue_pair: VirtioVhostGuestQueuePair,
-        mapping: Mapping,
+        mapping: Arc<Mutex<Mapping>>,
         ioeventfds: Arc<Mutex<IoEventFds>>,
         queues: u8,
-        vm: Box<dyn VM>,
+        vm: super::InternalVM,
     ) -> Self {
         Self {
             queue_pair,
@@ -626,22 +642,12 @@ impl FrontendRequestQueuePair {
         }
     }
 
-    #[cfg(any())]
     /// Return a mutable reference to the VM.
     ///
     /// This will never panic, and unless the queue pair is moved,
     /// it will always return the same address.
-    pub fn vm_mut(&mut self) -> &mut U {
+    pub(super) fn vm_mut(&mut self) -> &mut super::InternalVM {
         &mut self.internals.vm
-    }
-
-    #[cfg(any())]
-    /// Return a reference to the VM.
-    ///
-    /// This will never panic, and unless the queue pair is moved,
-    /// it will always return the same address.
-    pub fn vm(&mut self) -> &U {
-        &self.internals.vm
     }
 
     pub fn set_fd(&mut self, fd: UnixStream) -> bool {
