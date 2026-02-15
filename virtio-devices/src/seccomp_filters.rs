@@ -35,6 +35,7 @@ pub enum Thread {
     VirtioVhostNetCtl,
     VirtioVsock,
     VirtioWatchdog,
+    VirtioVhostGuest,
 }
 
 /// Shorthand for chaining `SeccompCondition`s with the `and` operator  in a `SeccompRule`.
@@ -113,6 +114,29 @@ fn create_virtio_mem_ioctl_seccomp_rule() -> Vec<SeccompRule> {
         and![Cond::new(1, ArgLen::Dword, Eq, IOMMU_IOAS_UNMAP).unwrap()],
         #[cfg(feature = "kvm")]
         and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_USER_MEMORY_REGION2).unwrap()],
+        #[cfg(feature = "mshv")]
+        and![Cond::new(1, ArgLen::Dword, Eq, MSHV_SET_GUEST_MEMORY()).unwrap()],
+    ]
+}
+
+fn create_virtio_vhost_guest_ioctl_seccomp_rule() -> Vec<SeccompRule> {
+    // Frontend memory is put into the guest in memory slots of its own.
+    // Both hypervisors can be built in, so each has rules of its own.
+    #[cfg(feature = "kvm")]
+    const KVM_IOEVENTFD: u64 = 0x4040_ae79;
+    #[cfg(feature = "kvm")]
+    const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020_ae46;
+    #[cfg(feature = "mshv")]
+    use hypervisor::mshv::mshv_ioctls::MSHV_IOEVENTFD;
+    or![
+        #[cfg(feature = "kvm")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_IOEVENTFD).unwrap()],
+        #[cfg(feature = "kvm")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_USER_MEMORY_REGION).unwrap()],
+        #[cfg(feature = "kvm")]
+        and![Cond::new(1, ArgLen::Dword, Eq, KVM_SET_USER_MEMORY_REGION2).unwrap()],
+        #[cfg(feature = "mshv")]
+        and![Cond::new(1, ArgLen::Dword, Eq, MSHV_IOEVENTFD()).unwrap()],
         #[cfg(feature = "mshv")]
         and![Cond::new(1, ArgLen::Dword, Eq, MSHV_SET_GUEST_MEMORY()).unwrap()],
     ]
@@ -356,6 +380,86 @@ fn virtio_watchdog_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     ]
 }
 
+fn getsockopt_rules() -> Vec<SeccompRule> {
+    [
+        libc::SO_ACCEPTCONN,
+        libc::SO_DOMAIN,
+        libc::SO_PROTOCOL,
+        libc::SO_TYPE,
+    ]
+    .into_iter()
+    .map(|p| {
+        and![
+            Cond::new(1, ArgLen::Dword, Eq, libc::SOL_SOCKET as u64).unwrap(),
+            Cond::new(2, ArgLen::Dword, Eq, p as u64).unwrap()
+        ]
+    })
+    .collect()
+}
+
+fn virtio_vhost_guest_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+    vec![
+        (
+            libc::SYS_recvmsg,
+            or![and![
+                Cond::new(
+                    2,
+                    ArgLen::Dword,
+                    Eq,
+                    (libc::MSG_DONTWAIT
+                        | libc::MSG_CMSG_CLOEXEC
+                        | libc::MSG_TRUNC
+                        | libc::MSG_CTRUNC) as _
+                )
+                .unwrap()
+            ]],
+        ),
+        (
+            libc::SYS_sendto,
+            or![and![
+                Cond::new(
+                    3,
+                    ArgLen::Dword,
+                    Eq,
+                    (libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) as _
+                )
+                .unwrap(),
+                Cond::new(4, ArgLen::Qword, Eq, 0).unwrap(),
+                Cond::new(5, ArgLen::Dword, Eq, 0).unwrap()
+            ]],
+        ),
+        (
+            libc::SYS_ioctl,
+            create_virtio_vhost_guest_ioctl_seccomp_rule(),
+        ),
+        (
+            libc::SYS_preadv2,
+            or![and![
+                Cond::new(2, ArgLen::Dword, Eq, 1).unwrap(),
+                Cond::new(3, ArgLen::Qword, Eq, u64::MAX).unwrap(),
+                Cond::new(5, ArgLen::Dword, Eq, libc::RWF_NOWAIT as _).unwrap()
+            ]],
+        ),
+        (libc::SYS_fstat, vec![]),
+        (libc::SYS_fstatfs, vec![]),
+        (
+            libc::SYS_accept4,
+            or![and![
+                Cond::new(3, ArgLen::Dword, Eq, libc::SOCK_CLOEXEC as _).unwrap()
+            ]],
+        ),
+        (
+            libc::SYS_newfstatat,
+            or![and![
+                Cond::new(3, ArgLen::Dword, Eq, libc::AT_EMPTY_PATH as _).unwrap()
+            ]],
+        ),
+        (libc::SYS_getsockopt, getsockopt_rules()),
+        (libc::SYS_readlinkat, vec![]),
+        (libc::SYS_getpeername, vec![]),
+    ]
+}
+
 fn get_seccomp_rules(thread_type: Thread) -> Vec<(i64, Vec<SeccompRule>)> {
     let mut rules = match thread_type {
         Thread::VirtioBalloon => virtio_balloon_thread_rules(),
@@ -374,6 +478,7 @@ fn get_seccomp_rules(thread_type: Thread) -> Vec<(i64, Vec<SeccompRule>)> {
         Thread::VirtioVhostNet => virtio_vhost_net_thread_rules(),
         Thread::VirtioVhostNetCtl => virtio_vhost_net_ctl_thread_rules(),
         Thread::VirtioVsock => virtio_vsock_thread_rules(),
+        Thread::VirtioVhostGuest => virtio_vhost_guest_thread_rules(),
         Thread::VirtioWatchdog => virtio_watchdog_thread_rules(),
     };
     rules.append(&mut virtio_thread_common());
