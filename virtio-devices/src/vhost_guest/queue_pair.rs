@@ -357,9 +357,11 @@ impl VirtioVhostGuestQueuePair {
                 msg_iovlen: iov.len(),
                 msg_control: (&raw mut tmp).cast(),
                 // SAFETY: remaining_files is less than or equal to MAX_ATTACHED_FD_ENTRIES (32)
-                msg_controllen: unsafe { libc::CMSG_SPACE(remaining_files.try_into().unwrap()) }
-                    .try_into()
-                    .unwrap(),
+                msg_controllen: unsafe {
+                    libc::CMSG_SPACE((remaining_files * size_of::<RawFd>()).try_into().unwrap())
+                }
+                .try_into()
+                .unwrap(),
                 msg_flags: 0,
             };
 
