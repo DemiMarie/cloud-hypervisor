@@ -2470,6 +2470,7 @@ dependencies = [
  "block",
  "epoll",
  "event_monitor",
+ "fd-utils",
  "hypervisor",
  "libc",
  "log",
