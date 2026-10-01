@@ -41,7 +41,7 @@ use vmm::vm_config::{
     BalloonConfig, ConsoleConfig, CpusConfig, DeviceConfig, DiskConfig, FsConfig,
     GenericVhostUserConfig, LandlockConfig, MemoryConfig, MemoryZoneConfig, NetConfig, NumaConfig,
     PciSegmentConfig, PlatformConfig, PmemConfig, RateLimiterGroupConfig, RngConfig, RtcConfig,
-    SerialConfig, TpmConfig, UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
+    SerialConfig, TpmConfig, UserDeviceConfig, VdpaConfig, VhostGuestConfig, VmConfig, VsockConfig,
 };
 use vmm::{GuestResetAction, GuestShutdownAction, vm_config};
 use vmm_sys_util::eventfd::EventFd;
@@ -626,6 +626,13 @@ struct Cli {
     version: bool,
     #[arg(
         long,
+        help = VhostGuestConfig::SYNTAX,
+        num_args = 1..,
+        group = "vm-config",
+    )]
+    vhost_guest: Vec<String>,
+    #[arg(
+        long,
         help = VsockConfig::SYNTAX,
         group = "vm-config",
     )]
@@ -673,6 +680,7 @@ impl<'a> From<&'a Cli> for VmParams<'a> {
             devices: cli.device.iter().map(String::as_str).collect(),
             user_devices: cli.user_device.iter().map(String::as_str).collect(),
             vdpa: cli.vdpa.iter().map(String::as_str).collect(),
+            vhost_guest: cli.vhost_guest.iter().map(String::as_str).collect(),
             vsock: cli.vsock.as_deref(),
             #[cfg(feature = "pvmemcontrol")]
             pvmemcontrol: cli.pvmemcontrol,
@@ -1450,6 +1458,7 @@ mod tests {
             devices: vec![],
             user_devices: vec![],
             vdpa: vec![],
+            vhost_guest: vec![],
             vsock: None,
             pvpanic: false,
             #[cfg(feature = "pvmemcontrol")]

@@ -162,8 +162,8 @@ use crate::vm_config::IvshmemConfig;
 use crate::vm_config::{
     ConsoleOutput, DEFAULT_IOMMU_ADDRESS_WIDTH_BITS, DEFAULT_PCI_SEGMENT_APERTURE_WEIGHT,
     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, IommuType, NetConfig,
-    PciDeviceCommonConfig, PmemConfig, UserDeviceConfig, VdpaConfig, VhostMode, VmConfig,
-    VsockConfig,
+    PciDeviceCommonConfig, PmemConfig, UserDeviceConfig, VdpaConfig, VhostGuestConfig, VhostMode,
+    VmConfig, VsockConfig,
 };
 use crate::{DEVICE_MANAGER_SNAPSHOT_ID, GuestRegion, PciDeviceInfo, device_node};
 
@@ -208,6 +208,7 @@ const VSOCK_DEVICE_NAME_PREFIX: &str = "_vsock";
 const WATCHDOG_DEVICE_NAME: &str = "__watchdog";
 const VFIO_DEVICE_NAME_PREFIX: &str = "_vfio";
 const VFIO_USER_DEVICE_NAME_PREFIX: &str = "_vfio_user";
+const VHOST_GUEST_DEVICE_NAME_PREFIX: &str = "_vhost_guest";
 const VIRTIO_PCI_DEVICE_NAME_PREFIX: &str = "_virtio-pci";
 
 /// Errors associated with device manager
@@ -263,6 +264,22 @@ pub enum DeviceManagerError {
     #[error("Cannot create virtio-fs device")]
     CreateVirtioFs(#[source] vhost_user::Error),
 
+    /// Cannot create virtio-vhost-guest device
+    #[error("Cannot create virtio-vhost-guest device")]
+    CreateVirtioVhostGuest(#[source] io::Error),
+
+    /// Virtio-vhost-guest devices need exactly one socket FD
+    #[error("Virtio-vhost-guest devices need exactly one socket FD")]
+    MissingVhostGuestFd,
+
+    /// Virtio-vhost-guest devices do not support migration
+    #[error("Virtio-vhost-guest devices do not support migration")]
+    CannotMigrateVirtioVhostGuest,
+
+    /// Cannot create virtio-vhost-guest device shared memory region
+    #[error("Cannot create virtio-vhost-guest shared memory region")]
+    CreateVirtioVhostGuestMemoryRegion(#[source] MemoryManagerError),
+
     /// Virtio-fs device was created without a socket.
     #[error("Virtio-fs device was created without a socket")]
     NoVirtioFsSock,
@@ -270,6 +287,10 @@ pub enum DeviceManagerError {
     /// Generic vhost-user device was created without a socket.
     #[error("Generic vhost-user device was created without a socket")]
     NoGenericVhostUserSock,
+
+    /// Generic vhost-user device was created without a socket.
+    #[error("Vhost-guest device was created without a socket")]
+    NoVhostGuestSock,
 
     /// Cannot create vhost-user-blk device
     #[error("Cannot create vhost-user-blk device")]
@@ -2985,6 +3006,9 @@ impl DeviceManager {
         // Add generic vhost-user if required
         self.make_generic_vhost_user_devices(snapshot)?;
 
+        // Add generic vhost-user if required
+        self.make_virtio_vhost_guest_devices(snapshot)?;
+
         // Add virtio-fs if required
         self.make_virtio_fs_devices(snapshot)?;
 
@@ -3408,6 +3432,112 @@ impl DeviceManager {
             self.virtio_devices.push(device);
         }
         self.config.lock().unwrap().net = net_devices;
+
+        Ok(())
+    }
+
+    fn make_virtio_vhost_guest_device(
+        &mut self,
+        vhost_guest_cfg: &mut VhostGuestConfig,
+        snapshot: Option<&Snapshot>,
+    ) -> DeviceManagerResult<MetaVirtioDevice> {
+        if snapshot.is_some() {
+            return Err(DeviceManagerError::CannotMigrateVirtioVhostGuest);
+        }
+        const SIZE: usize = 1usize << 40;
+        let id = match vhost_guest_cfg.pci_common.id.as_ref() {
+            Some(id) => id.clone(),
+            None => vhost_guest_cfg
+                .pci_common
+                .id
+                .insert(self.next_device_name(VHOST_GUEST_DEVICE_NAME_PREFIX)?)
+                .clone(),
+        };
+        info!("Creating virtio-vhost-guest device: {vhost_guest_cfg:?}");
+
+        let (virtio_device, migratable_device) = {
+            // Rebooting creates the device again from the configuration.
+            let listener = match vhost_guest_cfg.fds.as_deref() {
+                Some([fd]) => fd
+                    .as_ref()
+                    .ok_or(DeviceManagerError::MissingVhostGuestFd)?
+                    .try_clone()
+                    .map_err(DeviceManagerError::CreateVirtioVhostGuest)?,
+                _ => return Err(DeviceManagerError::MissingVhostGuestFd),
+            };
+            let exit_evt = self
+                .exit_evt
+                .try_clone()
+                .map_err(DeviceManagerError::EventFd)?;
+            // Allocated last, so that the errors above do not leak it.
+            let Some(seg) = self.pci_segments[usize::from(vhost_guest_cfg.pci_common.pci_segment)]
+                .mem64_allocator
+                .lock()
+                .unwrap()
+                .allocate(
+                    None,
+                    SIZE.try_into().unwrap(),
+                    Some(SIZE.try_into().unwrap()),
+                )
+            else {
+                return Err(DeviceManagerError::CreateVirtioVhostGuest(
+                    io::Error::other("Cannot allocate shared memory BAR"),
+                ));
+            };
+            let virtio_vhost_guest = Arc::new(Mutex::new(
+                virtio_devices::VhostGuest::new(
+                    id.clone(),
+                    self.seccomp_action.clone(),
+                    exit_evt,
+                    vhost_guest_cfg.max_queues,
+                    vhost_guest_cfg.uuid,
+                    vhost_guest_cfg.device_type,
+                    listener,
+                    Arc::clone(&self.address_manager.vm),
+                    self.force_access_platform | vhost_guest_cfg.pci_common.iommu.attached(),
+                    SIZE.try_into().unwrap(),
+                    Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()),
+                    seg,
+                )
+                .map_err(|e| {
+                    self.pci_segments[usize::from(vhost_guest_cfg.pci_common.pci_segment)]
+                        .mem64_allocator
+                        .lock()
+                        .unwrap()
+                        .free(seg, SIZE.try_into().unwrap());
+                    DeviceManagerError::CreateVirtioVhostGuest(e)
+                })?,
+            ));
+            (
+                Arc::clone(&virtio_vhost_guest) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>,
+                virtio_vhost_guest as Arc<Mutex<dyn Migratable>>,
+            )
+        };
+
+        // Fill the device tree with a new node. In case of restore, we
+        // know there is nothing to do, so we can simply override the
+        // existing entry.
+        self.device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, migratable_device));
+
+        Ok(MetaVirtioDevice {
+            virtio_device,
+            pci_common: vhost_guest_cfg.pci_common.clone(),
+            dma_handler: None,
+        })
+    }
+
+    fn make_virtio_vhost_guest_devices(
+        &mut self,
+        snapshot: Option<&Snapshot>,
+    ) -> DeviceManagerResult<()> {
+        let mut vhost_guest_devices = self.config.lock().unwrap().vhost_guest.clone();
+        for vhost_guest_cfg in vhost_guest_devices.iter_mut() {
+            let device = self.make_virtio_vhost_guest_device(vhost_guest_cfg, snapshot)?;
+            self.virtio_devices.push(device);
+        }
 
         Ok(())
     }
@@ -5875,6 +6005,24 @@ impl DeviceManager {
         self.validate_identifier(&fs_cfg.pci_common.id)?;
 
         let device = self.make_virtio_fs_device(fs_cfg, None)?;
+        self.hotplug_virtio_pci_device(device)
+    }
+
+    pub fn add_vhost_guest(
+        &mut self,
+        vhost_guest_cfg: &mut VhostGuestConfig,
+    ) -> DeviceManagerResult<PciDeviceInfo> {
+        self.validate_identifier(&vhost_guest_cfg.pci_common.id)?;
+
+        if disk_cfg.pci_common.iommu.attached()
+            && !self.is_iommu_segment(disk_cfg.pci_common.pci_segment)
+        {
+            return Err(DeviceManagerError::InvalidIommuHotplug(
+                disk_cfg.pci_common.pci_segment,
+            ));
+        }
+
+        let device = self.make_virtio_vhost_guest_device(vhost_guest_cfg, None)?;
         self.hotplug_virtio_pci_device(device)
     }
 
