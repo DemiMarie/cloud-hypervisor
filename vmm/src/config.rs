@@ -25,6 +25,7 @@ use option_parser::{
 use pci::NUM_DEVICE_IDS;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 use virtio_bindings::virtio_blk::VIRTIO_BLK_ID_BYTES;
 use virtio_bindings::virtio_ids::*;
 use virtio_devices::block::MINIMUM_BLOCK_QUEUE_SIZE;
@@ -227,6 +228,16 @@ pub enum Error {
     #[cfg(target_arch = "x86_64")]
     #[error("Error parsing CPUID overrides")]
     InvalidCpuidOverride(#[source] CpuidOverrideParseError),
+    #[error("Error parsing --vhost-guest items")]
+    ParseVhostGuest(#[source] OptionParserError),
+    #[error("Error parsing --vhost-guest: Socket missing")]
+    ParseVhostGuestSocketMissing,
+    #[error("Error parsing --vhost-guest: UUID missing")]
+    ParseVhostGuestUuidMissing,
+    #[error("Error parsing --vhost-guest: Device type missing")]
+    ParseVhostGuestDeviceTypeMissing,
+    #[error("Error parsing --vhost-guest: Maximum number of queues missing")]
+    ParseVhostGuestMaxQueuesMissing,
 }
 
 #[derive(Debug, PartialEq, Eq, Error)]
@@ -686,6 +697,7 @@ pub struct VmParams<'a> {
     pub devices: Vec<&'a str>,
     pub user_devices: Vec<&'a str>,
     pub vdpa: Vec<&'a str>,
+    pub vhost_guest: Vec<&'a str>,
     pub vsock: Option<&'a str>,
     #[cfg(feature = "pvmemcontrol")]
     pub pvmemcontrol: bool,
@@ -3159,6 +3171,67 @@ impl VdpaConfig {
     }
 }
 
+impl VhostGuestConfig {
+    pub const SYNTAX: &'static str = "Virtio vhost-guest parameters \
+\"fd=<socket fd>,uuid=<uuid>,device_type=<device_type>,max_queues=<max_queues>,\
+iommu=on|off,id=<device_id>,pci_segment=<segment_id>,pci_device_id=<pci_slot>\"";
+
+    /// # Safety
+    /// Live FDs named in the input must be exclusively owned by the caller.
+    /// Referenced descriptors may be consumed even if parsing fails.
+    pub unsafe fn parse(vhost_guest: &str) -> Result<Self> {
+        let mut parser = OptionParser::new();
+        parser
+            .add("fd")
+            .add("uuid")
+            .add("device_type")
+            .add("max_queues")
+            .add_all(PciDeviceCommonConfig::OPTIONS_IOMMU);
+        parser.parse(vhost_guest).map_err(Error::ParseVhostGuest)?;
+
+        let pci_common = PciDeviceCommonConfig::parse(vhost_guest)?;
+        let uuid: Uuid = parser
+            .convert("uuid")
+            .map_err(Error::ParseVhostGuest)?
+            .ok_or(Error::ParseVhostGuestUuidMissing)?;
+        let device_type = parser
+            .convert("device_type")
+            .map_err(Error::ParseVhostGuest)?
+            .ok_or(Error::ParseVhostGuestDeviceTypeMissing)?;
+        let max_queues = parser
+            .convert("max_queues")
+            .map_err(Error::ParseVhostGuest)?
+            .ok_or(Error::ParseVhostGuestMaxQueuesMissing)?;
+        let fds = parser
+            .convert::<IntegerList>("fd")
+            .map_err(Error::ParseVhostGuest)?
+            .map(|v| {
+                v.0.into_iter()
+                    // SAFETY: The caller transfers ownership of the inherited CLI descriptors.
+                    .map(|fd| unsafe { take_inherited_fd(fd) })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        if fds.as_ref().map_or(0, Vec::len) != 1 {
+            return Err(Error::ParseVhostGuestSocketMissing);
+        }
+        Ok(VhostGuestConfig {
+            pci_common,
+            uuid: uuid.into_bytes(),
+            device_type,
+            max_queues,
+            // SAFETY: this is not actually safe, but the API makes a safe solution
+            // impossible. The proper fix is to collect all FDs greater than 2 at
+            // the start of main() into a set, and then remove FDs as needed.
+            fds: fds.unwrap().into_iter().next().unwrap(),
+        })
+    }
+
+    pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
+        self.pci_common.validate(vm_config, true)
+    }
+}
+
 impl VsockConfig {
     pub const SYNTAX: &'static str = "Virtio VSOCK parameters \
         \"cid=<context_id>,socket=<socket_path>,socket_type=stream|seqpacket,iommu=off|virtio,id=<device_id>,\
@@ -3390,6 +3463,15 @@ pub struct RestoredVfioConfig {
 
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub struct RestoredVhostGuestConfig {
+    pub id: String,
+    // Deserialized FDs are discarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd: ExternalFd,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct RestoreConfig {
     pub source_url: PathBuf,
     #[serde(default)]
@@ -3472,9 +3554,12 @@ impl RestoreConfig {
             .add("num_ondemand_handlers")
             .add("net_fds")
             .add("prefault")
+            .add("vfio_fds")
+            .add("iommufd_fd")
             .add("resume")
             .add("source_url")
             .add("vfio_fds")
+            .add("vhost_guest_fds")
             .add("zone_updates")
             .add_all(ConsoleOutput::UPDATE_OPTIONS);
         parser.parse(restore).map_err(Error::ParseRestore)?;
@@ -3840,6 +3925,7 @@ impl VmConfig {
             || self.pmem.iter().any(|p| attached(&p.pci_common))
             || self.vdpa.iter().any(|v| attached(&v.pci_common))
             || self.devices.iter().any(|d| attached(&d.pci_common))
+            || self.vhost_guest.iter().any(|v| attached(&v.pci_common))
             || attached(&self.rng.pci_common)
             || attached(&self.console.pci_common)
             || self.rtc.as_ref().is_some_and(|r| attached(&r.pci_common))
@@ -4330,6 +4416,7 @@ impl VmConfig {
                 .iter()
                 .copied()
                 .chain(vm_params.devices.iter().copied())
+                .chain(vm_params.vhost_guest.iter().copied())
                 .chain(vm_params.platform),
         )?;
 
@@ -4421,6 +4508,13 @@ impl VmConfig {
         if let Some(vs) = &vm_params.vsock {
             let vsock_config = VsockConfig::parse(vs)?;
             vsock = Some(vsock_config);
+        }
+
+        let mut vhost_guest = Vec::new();
+        for item in &vm_params.vhost_guest {
+            // SAFETY: The caller transfers ownership of the inherited CLI descriptors.
+            let vhost_guest_config = unsafe { VhostGuestConfig::parse(item)? };
+            vhost_guest.push(vhost_guest_config);
         }
 
         let pci_segments = vm_params
@@ -4524,6 +4618,7 @@ impl VmConfig {
             tpm,
             landlock_enable: vm_params.landlock_enable,
             landlock_rules,
+            vhost_guest,
             #[cfg(feature = "ivshmem")]
             ivshmem,
         };
@@ -4581,6 +4676,12 @@ impl VmConfig {
         self.vdpa
             .retain(|dev| dev.pci_common.id.as_deref() != Some(id));
         removed |= self.vdpa.len() != len;
+
+        // Remove if vhost-guest device
+        let len = self.vhost_guest.len();
+        self.vhost_guest
+            .retain(|vsock| vsock.pci_common.id.as_deref() != Some(id));
+        removed |= self.net.len() != len;
 
         // Remove if vsock device
         removed |= self
@@ -7859,6 +7960,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             user_devices: vec![],
             vdpa: vec![],
             vsock: None,
+            vhost_guest: vec![],
             #[cfg(feature = "pvmemcontrol")]
             pvmemcontrol: None,
             pvpanic: false,
@@ -8090,6 +8192,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             landlock_rules: Box::new([]),
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            vhost_guest: vec![],
         };
 
         let valid_config = RestoreConfig {
@@ -8419,6 +8522,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             landlock_rules: Box::new([]),
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            vhost_guest: vec![],
         };
 
         valid_config.validate().unwrap();

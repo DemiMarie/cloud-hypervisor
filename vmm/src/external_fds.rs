@@ -17,13 +17,16 @@ use thiserror::Error;
 use crate::api::VmReceiveMigrationData;
 use crate::config;
 use crate::config::{RestoreConfig, RestoredNetConfig, RestoredVfioConfig};
-use crate::vm_config::{DeviceConfig, ExternalFd, NetConfig, PlatformConfig, VmConfig};
+use crate::vm_config::{
+    DeviceConfig, ExternalFd, NetConfig, PlatformConfig, VhostGuestConfig, VmConfig,
+};
 
 /// A resource that can be backed by one or more file descriptors.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum Target {
     Net { id: String },
     Vfio { id: String },
+    VhostGuest { id: String },
     Iommu,
 }
 
@@ -33,6 +36,7 @@ impl fmt::Display for Target {
         match self {
             Target::Net { id } => write!(f, "net({id})"),
             Target::Vfio { id } => write!(f, "vfio({id})"),
+            Target::VhostGuest { id } => write!(f, "vhost-guest({id})"),
             Target::Iommu => write!(f, "iommu"),
         }
     }
@@ -387,6 +391,31 @@ impl ScmRights for DeviceConfig {
     }
     fn take_fds(&mut self) -> Vec<ExternalFd> {
         vec![mem::take(&mut self.fd)]
+    }
+}
+
+impl ScmRights for VhostGuestConfig {
+    fn consume_fds(&mut self, files: Vec<File>) -> Result<(), ScmRightsError> {
+        if files.len() > 1 {
+            let target = self.pci_common.id.as_ref().map_or_else(
+                || "vhost-guest device".to_owned(),
+                |id| Target::VhostGuest { id: id.clone() }.to_string(),
+            );
+            Err(ScmRightsError::FdCountMismatch {
+                targets: format!("{target} x1"),
+                count: FdCount {
+                    expected: 1,
+                    actual: files.len(),
+                },
+            })
+        } else {
+            self.fds = files.into_iter().map(From::from).next().unwrap_or_default();
+            Ok(())
+        }
+    }
+
+    fn take_fds(&mut self) -> Vec<ExternalFd> {
+        vec![mem::take(&mut self.fds)]
     }
 }
 
