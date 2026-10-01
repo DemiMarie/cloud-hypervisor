@@ -341,6 +341,17 @@ impl Parseable for Toggle {
     }
 }
 
+/// A UUID.
+pub struct Uuid(pub uuid::Uuid);
+
+impl Parseable for Uuid {
+    type Err = uuid::Error;
+
+    fn from_str(input: &str) -> Result<Self, <Self as Parseable>::Err> {
+        <uuid::Uuid as FromStr>::from_str(input).map(Self)
+    }
+}
+
 /// A byte size parsed from a human-readable string with optional `K`, `M`, or `G` suffix.
 ///
 /// The suffix is binary (1K = 1024, 1M = 1048576, 1G = 1073741824).
