@@ -29,7 +29,7 @@ use vm_device::interrupt::{
     InterruptIndex, InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig,
 };
 use vm_device::{BusDevice, PciBarType, Resource};
-use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryRegion};
+use vm_memory::{Address, GuestAddress, GuestAddressSpace};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::AccessPlatform;
 use vmm_sys_util::eventfd::EventFd;
@@ -778,6 +778,13 @@ impl VirtioPciDevice {
         self.queue_evts.as_slice()
     }
 
+    /// Whether `base` is the address of the shared memory BAR.
+    fn is_shm_bar(&self, base: u64) -> bool {
+        self.bar_regions
+            .iter()
+            .any(|bar| bar.idx() == VIRTIO_SHM_BAR_INDEX && bar.addr() == base)
+    }
+
     fn is_driver_ready(&self) -> bool {
         let ready_bits =
             (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DEVICE_DRIVER_OK | DEVICE_FEATURES_OK) as u8;
@@ -1285,11 +1292,10 @@ impl PciDevice for VirtioPciDevice {
 
         // Allocate a dedicated BAR if there are some shared memory regions.
         if let Some(shm_list) = device.get_shm_regions() {
-            let mapping = shm_list.mapping.lock().unwrap();
             let bar = PciBarConfiguration::default()
                 .set_index(VIRTIO_SHM_BAR_INDEX)
-                .set_address(mapping.start_addr().raw_value())
-                .set_size(mapping.len());
+                .set_address(shm_list.addr.raw_value())
+                .set_size(shm_list.len);
 
             // The creation of the PCI BAR and its associated capabilities must
             // happen only during the creation of a brand new VM. When a VM is
@@ -1297,7 +1303,7 @@ impl PciDevice for VirtioPciDevice {
             // right content, therefore we don't need to go through this codepath.
             if !restoring {
                 self.configuration.add_pci_bar(&bar).map_err(|e| {
-                    PciDeviceError::IoRegistrationFailed(mapping.start_addr().raw_value(), e)
+                    PciDeviceError::IoRegistrationFailed(shm_list.addr.raw_value(), e)
                 })?;
 
                 for (idx, shm) in shm_list.region_list.iter().enumerate() {
@@ -1344,15 +1350,12 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> io::Result<()> {
-        if bar_idx == VIRTIO_SHM_BAR_INDEX
-            && let Some(shm_list) = self.device.lock().unwrap().get_shm_regions()
-        {
-            shm_list
-                .mapping
-                .lock()
-                .unwrap()
-                .move_guest_address(GuestAddress(new_base))
-                .map_err(io::Error::other)?;
+        if bar_idx == VIRTIO_SHM_BAR_INDEX {
+            let mut device = self.device.lock().unwrap();
+            if let Some(mut shm_list) = device.get_shm_regions() {
+                shm_list.addr = GuestAddress(new_base);
+                device.set_shm_regions(shm_list).map_err(io::Error::other)?;
+            }
         }
 
         for bar in self.bar_regions.iter_mut() {
@@ -1379,7 +1382,12 @@ impl PciDevice for VirtioPciDevice {
         self.configuration.restore_bar_addr(params);
     }
 
-    fn read_bar(&mut self, _base: u64, offset: u64, data: &mut [u8]) {
+    fn read_bar(&mut self, base: u64, offset: u64, data: &mut [u8]) {
+        if self.is_shm_bar(base) {
+            // A part of the shared memory BAR with no memory in it.
+            data.fill(0xff);
+            return;
+        }
         match offset {
             o if o < COMMON_CONFIG_BAR_OFFSET + COMMON_CONFIG_SIZE => {
                 self.common_config
@@ -1473,6 +1481,10 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn write_bar(&mut self, base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
+        if self.is_shm_bar(base) {
+            // A part of the shared memory BAR with no memory in it.
+            return None;
+        }
         let initial_ready = self.is_driver_ready();
         match offset {
             o if o < COMMON_CONFIG_BAR_OFFSET + COMMON_CONFIG_SIZE => {

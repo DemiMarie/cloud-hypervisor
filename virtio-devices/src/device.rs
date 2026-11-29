@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::num::Wrapping;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
-use std::sync::{Arc, Mutex};
 use std::{cmp, io, result, thread};
 
 use anyhow::anyhow;
@@ -19,6 +19,7 @@ use log::{error, info, warn};
 use seccompiler::SeccompAction;
 use virtio_bindings::virtio_config::VIRTIO_F_ACCESS_PLATFORM;
 use virtio_queue::Queue;
+use vm_memory::GuestAddress;
 use vm_migration::{MigratableError, Pausable};
 use vm_virtio::{AccessPlatform, AccessType, VirtioDeviceType};
 use vmm_sys_util::eventfd::EventFd;
@@ -27,8 +28,7 @@ use crate::epoll_helper::EpollHelperError;
 use crate::seccomp_filters::Thread;
 use crate::thread_helper::spawn_virtio_thread;
 use crate::{
-    ActivateError, ActivateResult, Error, GuestMemory, GuestRegion, PauseCommon,
-    VIRTIO_F_RING_INDIRECT_DESC,
+    ActivateError, ActivateResult, Error, GuestMemory, PauseCommon, VIRTIO_F_RING_INDIRECT_DESC,
 };
 
 #[derive(Debug)]
@@ -51,9 +51,12 @@ pub struct VirtioSharedMemory {
     pub len: u64,
 }
 
+/// A shared memory BAR.  The device puts memory into it, and moves that
+/// memory when the BAR moves.  Parts with no memory are not backed.
 #[derive(Clone)]
 pub struct VirtioSharedMemoryList {
-    pub mapping: Arc<Mutex<GuestRegion>>,
+    pub addr: GuestAddress,
+    pub len: u64,
     pub region_list: Vec<VirtioSharedMemory>,
 }
 
@@ -145,7 +148,8 @@ pub trait VirtioDevice: Send {
         None
     }
 
-    /// Updates the list of shared memory regions required by the device.
+    /// Moves the shared memory BAR, and the memory the device put in it, to
+    /// `shm_regions.addr`.  If that fails, nothing moves.
     fn set_shm_regions(
         &mut self,
         _shm_regions: VirtioSharedMemoryList,
