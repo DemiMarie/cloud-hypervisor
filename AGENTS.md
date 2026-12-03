@@ -18,6 +18,8 @@ reviewable, and compatible with the project's normal engineering constraints.
   vhost-user, PCI, and vDPA devices as untrusted. The host, the management
   interfaces (command line, HTTP and D-Bus APIs), migration peers, and
   snapshots are trusted. See `docs/threat-model.md` for details and exceptions.
+- If they are available, always use an LSP client instead of text processing
+  tools.
 
 ### Change Guidelines
 
