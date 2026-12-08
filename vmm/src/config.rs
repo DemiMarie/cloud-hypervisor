@@ -358,6 +358,9 @@ pub enum ValidationError {
     /// Invalid number of queues
     #[error("Invalid number of queues: {0}")]
     InvalidNumQueues(usize),
+    /// A vhost-guest device needs exactly one listening socket
+    #[error("A vhost-guest device needs exactly one listening socket")]
+    VhostGuestSocketMissing,
     /// Insufficient vCPUs for queues
     #[error("Queue count ({0}) must not exceed boot vCPUs ({1})")]
     TooManyQueues(u16 /* queues */, usize /* vCPUs */),
@@ -3232,7 +3235,16 @@ iommu=on|off,id=<device_id>,pci_segment=<segment_id>,pci_device_id=<pci_slot>\""
     }
 
     pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
-        self.pci_common.validate(vm_config, true)
+        self.pci_common.validate(vm_config, true)?;
+
+        // REVIEW: before, a device without a socket passed validation, and
+        // vm.create or a cold add failed only at boot.
+        // The API cannot pass the socket in the VM configuration.
+        if self.fds.is_none() {
+            return Err(ValidationError::VhostGuestSocketMissing);
+        }
+
+        Ok(())
     }
 }
 
