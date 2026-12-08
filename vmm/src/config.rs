@@ -3180,6 +3180,10 @@ iommu=on|off,id=<device_id>,pci_segment=<segment_id>,pci_device_id=<pci_slot>\""
     /// Live FDs named in the input must be exclusively owned by the caller.
     /// Referenced descriptors may be consumed even if parsing fails.
     pub unsafe fn parse(vhost_guest: &str) -> Result<Self> {
+        // REVIEW: before, fd=[3,3] made two owners of descriptor 3, which was
+        // closed twice. VmConfig::parse() checks the whole command line, but
+        // ch-remote parses this option on its own.
+        validate_inherited_fds([vhost_guest])?;
         let mut parser = OptionParser::new();
         parser
             .add("fd")
