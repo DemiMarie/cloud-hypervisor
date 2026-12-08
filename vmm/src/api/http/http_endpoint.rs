@@ -46,11 +46,12 @@ use crate::api;
 use crate::api::VmCoredump;
 use crate::api::http::{EndpointHandler, HttpError, error_response};
 use crate::api::{
-    AddDisk, ApiAction, ApiError, ApiRequest, DeviceConfig, NetConfig, VmAddDevice, VmAddFs,
-    VmAddGenericVhostUser, VmAddNet, VmAddPmem, VmAddUserDevice, VmAddVdpa, VmAddVhostGuest,
-    VmAddVsock, VmBoot, VmCancelMigration, VmConfig, VmCounters, VmDelete, VmNmi, VmPause,
-    VmPowerButton, VmReboot, VmReceiveMigration, VmReceiveMigrationData, VmRemoveDevice, VmResize,
-    VmResizeDisk, VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot,
+    AddDisk, ApiAction, ApiError, ApiRequest, DeviceConfig, NetConfig, VhostGuestConfig,
+    VmAddDevice, VmAddFs, VmAddGenericVhostUser, VmAddNet, VmAddPmem, VmAddUserDevice, VmAddVdpa,
+    VmAddVhostGuest, VmAddVsock, VmBoot, VmCancelMigration, VmConfig, VmCounters, VmDelete, VmNmi,
+    VmPause, VmPowerButton, VmReboot, VmReceiveMigration, VmReceiveMigrationData, VmRemoveDevice,
+    VmResize, VmResizeDisk, VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown,
+    VmSnapshot,
 };
 use crate::config::RestoreConfig;
 use crate::cpu::Error as CpuError;
@@ -211,7 +212,6 @@ vm_action_put_handler_body!(VmAddFs);
 vm_action_put_handler_body!(VmAddGenericVhostUser);
 vm_action_put_handler_body!(VmAddPmem);
 vm_action_put_handler_body!(VmAddVdpa);
-vm_action_put_handler_body!(VmAddVhostGuest);
 vm_action_put_handler_body!(VmAddVsock);
 vm_action_put_handler_body!(VmAddUserDevice);
 vm_action_put_handler_body!(VmRemoveDevice);
@@ -266,6 +266,31 @@ impl PutHandler for VmAddNet {
 }
 
 impl GetHandler for VmAddNet {}
+
+// REVIEW: the generic handler took only a JSON body, which cannot carry the
+// listening socket, so the endpoint always failed. Like VmAddNet, the socket
+// comes with SCM_RIGHTS.
+impl PutHandler for VmAddVhostGuest {
+    fn handle_request(
+        &'static self,
+        api_notifier: EventFd,
+        api_sender: Sender<ApiRequest>,
+        body: &Option<Body>,
+        files: Vec<File>,
+    ) -> result::Result<Option<Body>, HttpError> {
+        if let Some(body) = body {
+            let mut vhost_guest_cfg: VhostGuestConfig = serde_json::from_slice(body.raw())?;
+            vhost_guest_cfg.consume_fds(files)?;
+
+            self.send(api_notifier, api_sender, vhost_guest_cfg)
+                .map_err(HttpError::ApiError)
+        } else {
+            Err(HttpError::BadRequest)
+        }
+    }
+}
+
+impl GetHandler for VmAddVhostGuest {}
 
 impl PutHandler for VmResize {
     fn handle_request(
