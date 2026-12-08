@@ -414,7 +414,11 @@ impl VhostGuestEpollHandler {
             Err(e) => {
                 if !matches!(e.kind(), ErrorKind::WouldBlock) {
                     error!("Failed to accept socket, setting DEVICE_NEEDS_RESET.  Error {e}.");
-                    self.needs_reset = true;
+                    // REVIEW: before, needs_reset took effect only at the next
+                    // event, which may never come, as the driver just waits for
+                    // FRONTEND_UP. The error stops the worker at once, and the
+                    // transport sets DEVICE_NEEDS_RESET.
+                    return Err(EpollHelperError::IoError(e));
                 }
                 Ok(())
             }
