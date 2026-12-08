@@ -411,6 +411,15 @@ impl VhostGuestEpollHandler {
                 assert!(self.frontend_requests.set_fd(sock));
                 Ok(())
             }
+            // REVIEW: before, this set DEVICE_NEEDS_RESET, so a frontend that
+            // connected and gave up could stop the device. The recursion ends:
+            // each call takes a connection off the non-blocking listener, and
+            // WouldBlock ends it.
+            // The frontend gave up before it was accepted.  Another one
+            // may be waiting.
+            Err(e) if e.kind() == ErrorKind::ConnectionAborted => {
+                self.accept_frontend_connection(helper)
+            }
             Err(e) => {
                 if !matches!(e.kind(), ErrorKind::WouldBlock) {
                     error!("Failed to accept socket, setting DEVICE_NEEDS_RESET.  Error {e}.");
