@@ -4188,6 +4188,15 @@ impl VmConfig {
             Self::validate_identifier(&mut id_list, &generic_vhost_user_device.pci_common.id)?;
         }
 
+        // REVIEW: before, vhost-guest devices were not validated, so one on a
+        // PCI segment that does not exist made the VMM panic, and two could
+        // have the same ID. Same checks as the other devices.
+        for vhost_guest in &self.vhost_guest {
+            vhost_guest.validate(self)?;
+
+            Self::validate_identifier(&mut id_list, &vhost_guest.pci_common.id)?;
+        }
+
         for pmem in &self.pmem {
             pmem.validate(self)?;
 
