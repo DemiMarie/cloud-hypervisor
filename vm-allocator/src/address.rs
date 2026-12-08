@@ -152,13 +152,13 @@ impl AddressAllocator {
             // ranges accumulate at the end of the address space.
             if let Some(size_delta) =
                 address.checked_sub(self.align_address(prev_end_address, alignment).raw_value())
+                && size_delta.raw_value() >= req_size
             {
-                let adjust = alignment.saturating_sub(1);
-                if size_delta.raw_value() >= req_size {
-                    return Some(
-                        self.align_address(address.unchecked_sub(req_size + adjust), alignment),
-                    );
-                }
+                // Round down, which stays above the previous range, as its
+                // end rounded up is aligned.  alignment is a power of two.
+                return Some(GuestAddress(
+                    (address.raw_value() - req_size) & !(alignment - 1),
+                ));
             }
         }
 
