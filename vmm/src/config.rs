@@ -3244,6 +3244,13 @@ iommu=on|off,id=<device_id>,pci_segment=<segment_id>,pci_device_id=<pci_slot>\""
             return Err(ValidationError::VhostGuestSocketMissing);
         }
 
+        // REVIEW: the device supports at most 255 queues. Before, only device
+        // creation checked this, so a device added to a created but not booted
+        // VM was accepted, and boot failed.
+        if self.max_queues > 255 {
+            return Err(ValidationError::InvalidNumQueues(self.max_queues as usize));
+        }
+
         Ok(())
     }
 }
