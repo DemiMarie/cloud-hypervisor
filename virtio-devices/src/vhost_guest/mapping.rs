@@ -162,15 +162,25 @@ impl Mapping {
             );
         }
 
-        let file_offset = FileOffset::new(fd.into(), mmap_offset);
-        let mapping = MmapRegion::from_file(file_offset, memory_size as usize)
-            .map_err(|e| Error::ReqHandlerError(io::Error::other(e)))?;
+        // REVIEW: before, MmapRegion::from_file() came first, and the dirty
+        // bitmap it allocates for a huge memory_size from the frontend failed
+        // to allocate and aborted the VMM before the BAR check could reject the
+        // size. The allocation fails for any size that does not fit in the BAR.
+        // Allocate first, since this bounds the size, and mapping allocates
+        // a dirty bitmap proportional to it.
         let Some(bar_offset) = self.address_allocator.allocate(None, memory_size, None) else {
             warn!(
                 "Failed to allocate {memory_size} bytes of address space in the guest for an incoming vhost-user message"
             );
             return Err(Error::BackendInternalError);
         };
+        let file_offset = FileOffset::new(fd.into(), mmap_offset);
+        let mapping = MmapRegion::from_file(file_offset, memory_size as usize).map_err(|e| {
+            // REVIEW: the room is allocated before mapping now, so a failed
+            // mapping gives it back.
+            self.address_allocator.free(bar_offset, memory_size);
+            Error::ReqHandlerError(io::Error::other(e))
+        })?;
         let guest_region = GuestRegion::from_mmap(
             mapping,
             GuestAddress(self.base.0 + bar_offset.0),
