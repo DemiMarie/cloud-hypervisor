@@ -139,6 +139,10 @@ fn create_virtio_vhost_guest_ioctl_seccomp_rule() -> Vec<SeccompRule> {
         and![Cond::new(1, ArgLen::Dword, Eq, MSHV_IOEVENTFD()).unwrap()],
         #[cfg(feature = "mshv")]
         and![Cond::new(1, ArgLen::Dword, Eq, MSHV_SET_GUEST_MEMORY()).unwrap()],
+        // REVIEW: translate_gva() issues this ioctl on SEV-SNP guests, and the
+        // filter killed the worker. Every other virtio worker allows it.
+        #[cfg(feature = "sev_snp")]
+        mshv_sev_snp_ioctl_seccomp_rule(),
     ]
 }
 
