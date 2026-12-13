@@ -4681,7 +4681,9 @@ impl VmConfig {
         let len = self.vhost_guest.len();
         self.vhost_guest
             .retain(|vsock| vsock.pci_common.id.as_deref() != Some(id));
-        removed |= self.net.len() != len;
+        // REVIEW: compared the net devices with the old number of vhost-guest
+        // devices.
+        removed |= self.vhost_guest.len() != len;
 
         // Remove if vsock device
         removed |= self
