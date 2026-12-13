@@ -19,6 +19,7 @@ use pci::PciBarRegion;
 use seccompiler::SeccompAction;
 use virtio_bindings::virtio_config::VIRTIO_F_ACCESS_PLATFORM;
 use virtio_queue::Queue;
+use vm_memory::GuestAddress;
 use vm_migration::{MigratableError, Pausable};
 use vm_virtio::{AccessPlatform, AccessType, VirtioDeviceType};
 use vmm_sys_util::eventfd::EventFd;
@@ -51,9 +52,18 @@ pub struct VirtioSharedMemory {
     pub len: u64,
 }
 
+// REVIEW: the vhost-guest device fills its BAR with many regions itself,
+// and needs the address and size of the BAR, which a single PciBarRegion
+// for the whole BAR cannot give it.
+/// A shared memory BAR.  The device puts memory into it, and moves that
+/// memory when the BAR moves.  Parts with no memory are not backed.
 #[derive(Clone)]
 pub struct VirtioSharedMemoryList {
-    pub mapping: Arc<Mutex<PciBarRegion>>,
+    /// Memory backing the whole BAR, which the transport moves with it, or
+    /// `None` if the device puts memory into the BAR itself.
+    pub mapping: Option<Arc<Mutex<PciBarRegion>>>,
+    pub addr: GuestAddress,
+    pub len: u64,
     pub region_list: Vec<VirtioSharedMemory>,
 }
 
@@ -153,7 +163,9 @@ pub trait VirtioDevice: Send {
         None
     }
 
-    /// Updates the list of shared memory regions required by the device.
+    /// Called when the transport moves a shared memory BAR without a
+    /// `mapping`.  Moves the memory the device put in the BAR to
+    /// `shm_regions.addr`.  If that fails, nothing moves.
     fn set_shm_regions(
         &mut self,
         _shm_regions: VirtioSharedMemoryList,

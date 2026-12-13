@@ -465,7 +465,9 @@ impl VirtioDevice for Pmem {
             return None;
         }
         Some(VirtioSharedMemoryList {
-            mapping: Arc::clone(&self.mapping),
+            mapping: Some(Arc::clone(&self.mapping)),
+            addr: GuestAddress(UNASSIGNED_BAR_ADDRESS),
+            len: self.mapping.lock().unwrap().len(),
             region_list: vec![VirtioSharedMemory {
                 offset: 0,
                 len: u64::from_le(self.config.size),

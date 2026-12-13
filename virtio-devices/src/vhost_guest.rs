@@ -122,7 +122,7 @@ use crate::{
     ActivateError, ActivateResult, ActivationContext, EPOLL_HELPER_EVENT_LAST, EpollHelper,
     EpollHelperError, EpollHelperHandler, PauseCommon, VIRTIO_F_ACCESS_PLATFORM,
     VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice, VirtioDeviceType, VirtioInterrupt,
-    VirtioInterruptType,
+    VirtioInterruptType, VirtioSharedMemory, VirtioSharedMemoryList,
 };
 
 /// Backend is ready.
@@ -1040,16 +1040,31 @@ impl VirtioDevice for VhostGuest {
         self.common.access_platform()
     }
 
-    #[cfg(any())]
+    // REVIEW: was compiled out, so the device had no shared memory BAR to
+    // map frontend memory into, and set_shm_regions() was gone.  Both are
+    // back as they were before.
     fn get_shm_regions(&self) -> Option<VirtioSharedMemoryList> {
         let mapping = self.mapping.lock().unwrap();
         Some(VirtioSharedMemoryList {
+            addr: mapping.base(),
+            len: mapping.size(),
             region_list: vec![VirtioSharedMemory {
                 offset: 0,
                 len: mapping.size(),
             }],
-            mapping: todo!(),
+            mapping: None,
         })
+    }
+
+    fn set_shm_regions(
+        &mut self,
+        shm_regions: VirtioSharedMemoryList,
+    ) -> result::Result<(), crate::Error> {
+        self.mapping
+            .lock()
+            .unwrap()
+            .move_to(shm_regions.addr)
+            .map_err(crate::Error::IoError)
     }
 
     fn is_removable(&self) -> bool {

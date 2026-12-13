@@ -1251,11 +1251,10 @@ impl PciDevice for VirtioPciDevice {
             } else {
                 UNASSIGNED_BAR_ADDRESS
             };
-            let size = shm_list.mapping.lock().unwrap().len();
             let bar = PciBarConfiguration::default()
                 .set_index(VIRTIO_SHM_BAR_INDEX)
                 .set_address(shm_bar_address)
-                .set_size(size.next_power_of_two());
+                .set_size(shm_list.len.next_power_of_two());
 
             if !restoring {
                 self.configuration
@@ -1309,16 +1308,22 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> io::Result<()> {
-        if bar_idx == VIRTIO_SHM_BAR_INDEX
-            && let Some(shm_list) = self.device.lock().unwrap().get_shm_regions()
-        {
-            let mut mapping = shm_list.mapping.lock().unwrap();
-            if new_base == UNASSIGNED_BAR_ADDRESS {
-                mapping.unassign().map_err(io::Error::other)?;
-            } else {
-                mapping
-                    .assign(GuestAddress(new_base))
-                    .map_err(io::Error::other)?;
+        if bar_idx == VIRTIO_SHM_BAR_INDEX {
+            let mut device = self.device.lock().unwrap();
+            if let Some(mut shm_list) = device.get_shm_regions() {
+                if let Some(mapping) = &shm_list.mapping {
+                    let mut mapping = mapping.lock().unwrap();
+                    if new_base == UNASSIGNED_BAR_ADDRESS {
+                        mapping.unassign().map_err(io::Error::other)?;
+                    } else {
+                        mapping
+                            .assign(GuestAddress(new_base))
+                            .map_err(io::Error::other)?;
+                    }
+                } else {
+                    shm_list.addr = GuestAddress(new_base);
+                    device.set_shm_regions(shm_list).map_err(io::Error::other)?;
+                }
             }
         }
 
@@ -1342,6 +1347,9 @@ impl PciDevice for VirtioPciDevice {
 
     fn read_bar(&mut self, bar_idx: usize, offset: u64, data: &mut [u8]) {
         if bar_idx != VIRTIO_CONFIG_BAR_INDEX {
+            // REVIEW: a part of the shared memory BAR with no memory in it,
+            // which reads as all ones, as unbacked MMIO does on real hardware.
+            data.fill(0xff);
             return;
         }
         match offset {
