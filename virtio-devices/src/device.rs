@@ -94,6 +94,12 @@ pub trait VirtioDevice: Send {
         0
     }
 
+    // REVIEW: the vhost-guest device implements this, but nothing declared
+    // it, so its implementation was compiled out.
+    /// Called when the driver sends device auxiliary notification `index`
+    /// without going through an ioeventfd.
+    fn device_auxiliary_notification(&self, _index: u16) {}
+
     /// The maximum number of driver auxiliary notifications the device supports.
     /// Most devices don't support any. Limited to
     /// [`crate::transport::MAX_DRIVER_AUXILIARY_NOTIFICATIONS`] device auxiliary

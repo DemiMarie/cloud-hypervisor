@@ -1032,7 +1032,7 @@ impl VirtioDevice for VhostGuest {
         ioeventfds.offset = base;
     }
 
-    #[cfg(any())]
+    // REVIEW: was #[cfg(any())], because VirtioDevice did not declare it.
     fn device_auxiliary_notification(&self, index: u16) {
         // The frontend can leave the counter at its maximum, and then the
         // write fails with EAGAIN.  The frontend has a notification
