@@ -1003,11 +1003,16 @@ impl VirtioDevice for VhostGuest {
                     num.try_into().unwrap(),
                 ))
             };
-            if let Err(e) = self.vm.unregister_ioevent(fd, &addr(ioeventfds.offset)) {
+            // Nothing is registered while the BAR is unassigned.
+            if ioeventfds.offset != 0
+                && let Err(e) = self.vm.unregister_ioevent(fd, &addr(ioeventfds.offset))
+            {
                 error!("Cannot unregister ioeventfd {num}: {e}");
             }
             // Without the ioeventfd, write_bar() signals the eventfd.
-            if let Err(e) = self.vm.register_ioevent(fd, &addr(base), None) {
+            if base != 0
+                && let Err(e) = self.vm.register_ioevent(fd, &addr(base), None)
+            {
                 error!("Cannot register ioeventfd {num}: {e}");
             }
         }
