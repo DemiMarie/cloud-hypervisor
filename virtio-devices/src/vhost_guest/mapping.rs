@@ -119,7 +119,7 @@ impl Mapping {
     ) -> Result<GuestAddress, Error> {
         let VhostUserMemoryRegion {
             guest_phys_addr,
-            memory_size,
+            mut memory_size,
             mmap_offset,
             user_addr,
         } = guest_region;
@@ -146,7 +146,10 @@ impl Mapping {
             return Err(Error::InvalidOperation("mmap offset must be page-aligned"));
         }
 
-        if memory_size & self.page_size_mask != 0 {
+        if is_log {
+            // The log is a bitmap of any size.  Map the pages it is in.
+            memory_size = memory_size.next_multiple_of(self.page_size_mask + 1);
+        } else if memory_size & self.page_size_mask != 0 {
             return Err(Error::InvalidOperation("Memory size must be page-aligned"));
         }
 
@@ -261,10 +264,7 @@ impl Mapping {
             memory_size: region.memory_size,
         };
         if region.guest_phys_addr == u64::MAX && region.user_addr == u64::MAX {
-            let Some((memory_size, log)) = self
-                .log_mapping
-                .take_if(|(memory_size, _)| *memory_size == region.memory_size)
-            else {
+            let Some((memory_size, log)) = self.log_mapping.take() else {
                 return Err(Error::InvalidOperation("Key not found"));
             };
             self.address_allocator.free(log.bar_offset, memory_size);
