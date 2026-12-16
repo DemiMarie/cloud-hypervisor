@@ -380,7 +380,7 @@ impl VhostGuestEpollHandler {
             // SAFETY: returned FD is valid
             unsafe { BorrowedFd::borrow_raw(helper.as_raw_fd()) }
                 .try_clone_to_owned()
-                .expect("dup failed"),
+                .map_err(EpollHelperError::IoError)?,
         );
         helper.run(pause_common, self)
     }
