@@ -325,7 +325,9 @@ impl Mapping {
         for moved in 0..regions.len() {
             if let Err(e) = regions[moved].place(base) {
                 for region in regions[..=moved].iter_mut().rev() {
-                    if region.place(old_base).is_err() {
+                    // Memory that is not registered is not in the guest, and
+                    // the next move puts it back.
+                    if region.place(old_base).is_err() && region.guest_region.is_registered() {
                         // The memory would be outside the BAR.
                         error!("Cannot put frontend memory back in the BAR");
                         process::abort();
