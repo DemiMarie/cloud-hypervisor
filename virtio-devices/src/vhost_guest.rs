@@ -53,12 +53,16 @@ fn extract_fd<'a>(
     fds: Fds<'a>,
 ) -> Option<(BorrowedFd<'a>, Direction)> {
     match rearm {
-        FdRearm::Neither => None,
-        FdRearm::Queue => {
+        FdRearm::Neither | FdRearm::Queue => {
             let fd = match direction {
                 Direction::Inbound => fds.queue_in,
                 Direction::Outbound => fds.queue_out,
             };
+            if matches!(rearm, FdRearm::Neither) {
+                // There is more to do.  Have epoll report the queue again,
+                // so that the worker handles kill and pause events first.
+                fd.write(1).expect("eventfd write never fails");
+            }
             // SAFETY: as_raw_fd returns valid FD
             let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) };
             // EventFds always need to be read.
@@ -481,7 +485,7 @@ impl VhostGuestEpollHandler {
         }
 
         while let Some(ev_type) = queue.pop_front() {
-            let mut process = |direction, queue_pair: &mut dyn QueuePair, ev_type: u16, offset| {
+            let process = |direction, queue_pair: &mut dyn QueuePair, offset| {
                 let translate: Option<Translate> = match self.access_platform.as_deref() {
                     None => None,
                     Some(a) => Some(&move |base, size| {
@@ -496,13 +500,9 @@ impl VhostGuestEpollHandler {
                         .map(GuestAddress)
                     }),
                 };
-                let queue: &mut VecDeque<u16> = &mut queue;
-                let (fd, produced_something) = queue_pair
+                let (_, produced_something) = queue_pair
                     .process(translate, direction, 50)
                     .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
-                if fd.is_none() {
-                    queue.push_back(ev_type);
-                }
                 Ok(if produced_something {
                     Some(offset)
                 } else {
@@ -527,19 +527,19 @@ impl VhostGuestEpollHandler {
                 }
                 // Frontend has sent requests, or backend has read them.
                 F2B_REQUEST_QUEUE_SPACE_AVAIL | F2B_REQUEST_READABLE => {
-                    process(Direction::Inbound, &mut self.frontend_requests, ev_type, 0)?
+                    process(Direction::Inbound, &mut self.frontend_requests, 0)?
                 }
                 // Backend has sent replies, or frontend has read them.
                 B2F_REPLY_AVAILABLE | B2F_REPLY_SENDABLE => {
-                    process(Direction::Outbound, &mut self.frontend_requests, ev_type, 1)?
+                    process(Direction::Outbound, &mut self.frontend_requests, 1)?
                 }
                 // Frontend has sent replies, or backend has read them.
                 F2B_REPLY_QUEUE_SPACE_AVAIL | F2B_REPLY_READABLE => {
-                    process(Direction::Inbound, &mut self.backend_requests, ev_type, 2)?
+                    process(Direction::Inbound, &mut self.backend_requests, 2)?
                 }
                 // Backend has sent requests, or frontend has read them.
                 B2F_REQUEST_AVAILABLE | B2F_REQUEST_SENDABLE => {
-                    process(Direction::Outbound, &mut self.backend_requests, ev_type, 3)?
+                    process(Direction::Outbound, &mut self.backend_requests, 3)?
                 }
                 evt if (MIN_KICK_EVENT..MIN_KICK_EVENT + 256).contains(&evt) => {
                     let vm = self.frontend_requests.vm_mut();
