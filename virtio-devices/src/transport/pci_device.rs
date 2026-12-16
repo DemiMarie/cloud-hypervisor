@@ -1532,14 +1532,17 @@ impl PciDevice for VirtioPciDevice {
                 // spec explicitly allows driving the device purely through the PCI_CFG window, so
                 // honour a doorbell that arrives this way.
                 let notify_offset = o - DEVICE_AUXILIARY_NOTIFICATION_BAR_OFFSET;
-                let queue_idx = (notify_offset
+                // Below MAX_DEVICE_AUXILIARY_NOTIFICATIONS, so this fits.
+                let index = (notify_offset
                     / u64::from(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER))
-                    as usize;
+                    as u16;
                 if notify_offset
                     .is_multiple_of(u64::from(DEVICE_AUXILIARY_NOTIFICATION_OFF_MULTIPLIER))
-                    && let Some(event) = self.device_auxiliary_notification_evts.get(queue_idx)
                 {
-                    event.write(1).ok();
+                    self.device
+                        .lock()
+                        .unwrap()
+                        .device_auxiliary_notification(index);
                 } else {
                     debug!(
                         "Device auxiliary notification BAR write matched \
