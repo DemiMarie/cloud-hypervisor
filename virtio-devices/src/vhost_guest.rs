@@ -118,10 +118,7 @@ use vm_virtio::AccessPlatform;
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::seccomp_filters::Thread;
-use crate::transport::{
-    MAX_DEVICE_AUXILIARY_NOTIFICATIONS, MAX_DRIVER_AUXILIARY_NOTIFICATIONS,
-    device_auxiliary_notification_addr,
-};
+use crate::transport::device_auxiliary_notification_addr;
 use crate::{
     ActivateError, ActivateResult, ActivationContext, EPOLL_HELPER_EVENT_LAST, EpollHelper,
     EpollHelperError, EpollHelperHandler, FeatureError, FeatureResult, PauseCommon,
@@ -813,12 +810,14 @@ impl VirtioDevice for VhostGuest {
         &self.common.queue_sizes
     }
 
+    /// The vring call and vring err of each vhost-user queue, and the log.
     fn max_device_auxiliary_notifications(&self) -> u16 {
-        MAX_DEVICE_AUXILIARY_NOTIFICATIONS
+        2 * u16::from(self.max_queues) + 1
     }
 
+    /// The vring kick of each vhost-user queue.
     fn max_driver_auxiliary_notifications(&self) -> u16 {
-        MAX_DRIVER_AUXILIARY_NOTIFICATIONS
+        u16::from(self.max_queues)
     }
 
     fn features(&self) -> u64 {
