@@ -973,11 +973,7 @@ impl VirtioDevice for VhostGuest {
             for (num, fd) in ioeventfds.fds.iter_mut().enumerate() {
                 if let Some(fd) = fd.take()
                     && offset != 0
-                {
-                    // Panic if we cannot deregister the ioeventfd,
-                    // which only happens if the kernel is out of
-                    // memory.
-                    hypervisor::Vm::unregister_ioevent(
+                    && let Err(e) = hypervisor::Vm::unregister_ioevent(
                         &*self.vm,
                         &fd,
                         &IoEventAddress::Mmio(device_auxiliary_notification_addr(
@@ -985,7 +981,8 @@ impl VirtioDevice for VhostGuest {
                             num.try_into().unwrap(),
                         )),
                     )
-                    .expect("cannot handle deregistration error");
+                {
+                    error!("Cannot unregister ioeventfd {num}: {e}");
                 }
             }
         }
@@ -999,37 +996,19 @@ impl VirtioDevice for VhostGuest {
         }
 
         for (num, fd) in ioeventfds.fds.iter().enumerate() {
-            if let Some(fd) = fd {
-                hypervisor::Vm::unregister_ioevent(
-                    &*self.vm,
-                    fd,
-                    &IoEventAddress::Mmio(device_auxiliary_notification_addr(
-                        ioeventfds.offset,
-                        num.try_into().unwrap(),
-                    )),
-                )
-                .expect("kernel OOM");
-                hypervisor::Vm::register_ioevent(
-                    &*self.vm,
-                    fd,
-                    &IoEventAddress::Mmio(device_auxiliary_notification_addr(
-                        base,
-                        num.try_into().unwrap(),
-                    )),
-                    None,
-                )
-                .expect("TODO: handle running out of ioevent registrations in the kernel");
-                // Panicking isn't great, but this is very unlikely.
-                // For it to happen, one of two things must happen:
-                //
-                // 1. A new device is concurrently being registered, so that new ioeventfds
-                //    must be registered.  The registration happens between unregistering
-                //    and reregistering the ioeventfds, and the new registration exceeds the
-                //    limit.
-                //
-                // 2. The kernel runs out of memory.
-                //
-                // This is not worth handling for now.
+            let Some(fd) = fd else { continue };
+            let addr = |base| {
+                IoEventAddress::Mmio(device_auxiliary_notification_addr(
+                    base,
+                    num.try_into().unwrap(),
+                ))
+            };
+            if let Err(e) = self.vm.unregister_ioevent(fd, &addr(ioeventfds.offset)) {
+                error!("Cannot unregister ioeventfd {num}: {e}");
+            }
+            // Without the ioeventfd, write_bar() signals the eventfd.
+            if let Err(e) = self.vm.register_ioevent(fd, &addr(base), None) {
+                error!("Cannot register ioeventfd {num}: {e}");
             }
         }
 
