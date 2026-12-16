@@ -770,8 +770,7 @@ impl VhostGuest {
         self.common.wait_for_epoll_threads();
     }
 
-    fn set_device_type(&mut self, device_type: u16) {
-        let mut config = self.config.lock().unwrap();
+    fn set_device_type(config: &mut VirtioVhostGuestConfig, device_type: u16) {
         let old_device_type = config.device_type;
         if old_device_type == 0 {
             config.device_type = device_type;
@@ -783,16 +782,14 @@ impl VhostGuest {
         }
     }
 
-    fn set_status(&mut self, status: u16) {
-        if status == VHOST_GUEST_BACKEND_STATUS_UP {
-            let mut config = self.config.lock().unwrap();
+    /// The driver can only set BACKEND_UP.  The device owns the other bits.
+    fn set_status(&self, config: &mut VirtioVhostGuestConfig, status: u16) {
+        if status & VHOST_GUEST_BACKEND_STATUS_UP != 0 {
             config.status |= VHOST_GUEST_BACKEND_STATUS_UP;
             self.accept_evt
                 .0
                 .write(1)
                 .expect("eventfd write never fails");
-        } else {
-            warn!("Guest tried to write bad status bit");
         }
     }
 }
@@ -838,17 +835,20 @@ impl VirtioDevice for VhostGuest {
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
         let mut bad = false;
+        // Held for the whole write, as a 32-bit write must be atomic.
+        let mut config = self.config.lock().unwrap();
+        let le16 = |data: &[u8]| u16::from_le_bytes(data.try_into().unwrap());
         if offset == offset_of!(VirtioVhostGuestConfig, device_type) as u64 {
             if data.len() == 4 {
-                self.set_device_type(u16::from_le_bytes(data[..2].try_into().unwrap()));
-                self.set_status(u16::from_le_bytes(data[2..].try_into().unwrap()));
+                Self::set_device_type(&mut config, le16(&data[..2]));
+                self.set_status(&mut config, le16(&data[2..]));
             } else if data.len() == 2 {
-                self.set_device_type(u16::from_le_bytes(data.try_into().unwrap()));
+                Self::set_device_type(&mut config, le16(data));
             } else {
                 bad = true;
             }
         } else if offset == offset_of!(VirtioVhostGuestConfig, status) as u64 && data.len() == 2 {
-            self.set_status(u16::from_le_bytes(data.try_into().unwrap()));
+            self.set_status(&mut config, le16(data));
         } else {
             bad = true;
         }
