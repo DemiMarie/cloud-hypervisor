@@ -125,6 +125,8 @@ pub type ActivateResult = result::Result<(), ActivateError>;
 pub enum FeatureError {
     #[error("VIRTIO_F_ACCESS_PLATFORM was offered but not acknowledged")]
     AccessPlatformNotAcknowledged,
+    #[error("VIRTIO_F_VERSION_1 was not acknowledged")]
+    Version1NotAcknowledged,
 }
 
 pub type FeatureResult = result::Result<(), FeatureError>;

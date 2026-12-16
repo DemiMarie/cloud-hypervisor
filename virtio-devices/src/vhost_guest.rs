@@ -120,9 +120,9 @@ use crate::transport::{
 };
 use crate::{
     ActivateError, ActivateResult, ActivationContext, EPOLL_HELPER_EVENT_LAST, EpollHelper,
-    EpollHelperError, EpollHelperHandler, PauseCommon, VIRTIO_F_ACCESS_PLATFORM,
-    VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice, VirtioDeviceType, VirtioInterrupt,
-    VirtioInterruptType, VirtioSharedMemory, VirtioSharedMemoryList,
+    EpollHelperError, EpollHelperHandler, FeatureError, FeatureResult, PauseCommon,
+    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioCommon, VirtioDevice, VirtioDeviceType,
+    VirtioInterrupt, VirtioInterruptType, VirtioSharedMemory, VirtioSharedMemoryList,
 };
 
 /// Backend is ready.
@@ -829,6 +829,15 @@ impl VirtioDevice for VhostGuest {
         self.common.ack_features(value);
     }
 
+    fn check_features(&self) -> FeatureResult {
+        self.common.check_features()?;
+        if self.common.feature_acked(VIRTIO_F_VERSION_1.into()) {
+            Ok(())
+        } else {
+            Err(FeatureError::Version1NotAcknowledged)
+        }
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
         self.read_config_from_slice(self.config.lock().unwrap().as_slice(), offset, data);
     }
@@ -872,6 +881,12 @@ impl VirtioDevice for VhostGuest {
     ) -> ActivateResult {
         if restoring {
             warn!("Cannot restore vhost-guest device");
+            return Err(ActivateError::BadActivate);
+        }
+        // A driver need not set FEATURES_OK.  The transport sets
+        // DEVICE_NEEDS_RESET when activation fails.
+        if let Err(e) = self.check_features() {
+            warn!("Cannot activate vhost-guest device: {e}");
             return Err(ActivateError::BadActivate);
         }
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
