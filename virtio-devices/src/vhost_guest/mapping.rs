@@ -27,7 +27,7 @@ use log::{error, warn};
 use pci::UNASSIGNED_BAR_ADDRESS;
 use vhost::vhost_user::Error;
 use vhost::vhost_user::message::VhostUserMemoryRegion;
-use vm_allocator::{AddressAllocator, GuestRegion, MemorySlotAllocator};
+use vm_allocator::{AddressAllocator, GuestRegion, GuestRegionError, MemorySlotAllocator};
 use vm_memory::bitmap::AtomicBitmap;
 use vm_memory::{FileOffset, GuestAddress, MmapRegion};
 
@@ -45,6 +45,27 @@ pub type Region = Arc<MmapRegion<AtomicBitmap>>;
 struct GuestRegionStatus {
     bar_offset: GuestAddress,
     guest_region: GuestRegion,
+}
+
+impl GuestRegionStatus {
+    /// Puts the region at its offset in a BAR at `base`, or takes it out
+    /// of the guest if the BAR is unassigned.
+    fn place(&mut self, base: GuestAddress) -> Result<(), GuestRegionError> {
+        let region = &mut self.guest_region;
+        if base.0 == UNASSIGNED_BAR_ADDRESS {
+            return if region.is_registered() {
+                region.unregister()
+            } else {
+                Ok(())
+            };
+        }
+        region.move_guest_address(GuestAddress(base.0 + self.bar_offset.0))?;
+        if region.is_registered() {
+            Ok(())
+        } else {
+            region.register()
+        }
+    }
 }
 
 pub struct Mapping {
@@ -302,14 +323,9 @@ impl Mapping {
             regions.reverse();
         }
         for moved in 0..regions.len() {
-            let to = GuestAddress(base.0 + regions[moved].bar_offset.0);
-            if let Err(e) = regions[moved].guest_region.move_guest_address(to) {
+            if let Err(e) = regions[moved].place(base) {
                 for region in regions[..=moved].iter_mut().rev() {
-                    let to = GuestAddress(old_base.0 + region.bar_offset.0);
-                    let region = &mut region.guest_region;
-                    if region.move_guest_address(to).is_err()
-                        || (!region.is_registered() && region.register().is_err())
-                    {
+                    if region.place(old_base).is_err() {
                         // The memory would be outside the BAR.
                         error!("Cannot put frontend memory back in the BAR");
                         process::abort();
