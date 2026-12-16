@@ -988,6 +988,11 @@ impl VirtioDevice for VhostGuest {
         }
     }
 
+    fn reset_inactive(&mut self) {
+        // The driver can write the configuration space before activation.
+        self.reset();
+    }
+
     fn set_config_address_base(&mut self, base: u64) {
         let mut ioeventfds = self.ioeventfds.lock().unwrap();
 

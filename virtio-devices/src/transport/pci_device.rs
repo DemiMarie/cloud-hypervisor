@@ -1585,6 +1585,8 @@ impl PciDevice for VirtioPciDevice {
             if self.device_activated.swap(false, Ordering::SeqCst) {
                 let mut device = self.device.lock().unwrap();
                 device.reset();
+            } else {
+                self.device.lock().unwrap().reset_inactive();
             }
 
             // Reset queue readiness, the common configuration and ISR status

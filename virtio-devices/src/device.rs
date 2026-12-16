@@ -164,6 +164,10 @@ pub trait VirtioDevice: Send {
     /// Optionally deactivates this device.
     fn reset(&mut self) {}
 
+    /// Called instead of [`Self::reset`] when the driver resets a device
+    /// that is not activated.
+    fn reset_inactive(&mut self) {}
+
     /// Returns the list of shared memory regions required by the device.
     fn get_shm_regions(&self) -> Option<VirtioSharedMemoryList> {
         None
