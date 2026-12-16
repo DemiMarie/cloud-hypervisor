@@ -3582,7 +3582,6 @@ impl RestoreConfig {
             .add("resume")
             .add("source_url")
             .add("vfio_fds")
-            .add("vhost_guest_fds")
             .add("zone_updates")
             .add_all(ConsoleOutput::UPDATE_OPTIONS);
         parser.parse(restore).map_err(Error::ParseRestore)?;
