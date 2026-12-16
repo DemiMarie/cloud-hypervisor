@@ -99,7 +99,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::result;
 use std::sync::{Arc, Mutex};
 
-use anyhow::anyhow;
 use epoll::ControlOptions;
 use event_monitor::event;
 use fd_utils::socket_util;
@@ -499,7 +498,7 @@ impl VhostGuestEpollHandler {
                 let queue: &mut VecDeque<u16> = &mut queue;
                 let (fd, produced_something) = queue_pair
                     .process(translate, direction, 50)
-                    .map_err(|e| EpollHelperError::HandleEvent(anyhow!(e)))?;
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 if fd.is_none() {
                     queue.push_back(ev_type);
                 }
@@ -555,14 +554,14 @@ impl VhostGuestEpollHandler {
                         ))
                         .map_err(|e| {
                             error!("Error triggering interrupt: {e}");
-                            EpollHelperError::HandleEvent(anyhow!(e))
+                            EpollHelperError::HandleEvent(e.into())
                         })?;
                     None
                 }
                 _ => {
-                    return Err(EpollHelperError::HandleEvent(anyhow!(
-                        "Unknown event for virtio-vhost-guest"
-                    )));
+                    return Err(EpollHelperError::HandleEvent(
+                        "Unknown event for virtio-vhost-guest".into(),
+                    ));
                 }
             };
             if let Some(queue) = res {
@@ -572,7 +571,7 @@ impl VhostGuestEpollHandler {
                     .trigger(VirtioInterruptType::Queue(queue))
                     .map_err(|e| {
                         error!("Error triggering interrupt: {e}");
-                        EpollHelperError::HandleEvent(anyhow!(e))
+                        EpollHelperError::HandleEvent(e.into())
                     })?;
             }
             if let Some(socket) = self.frontend_requests.vm_mut().backend_socket.take() {
@@ -582,10 +581,10 @@ impl VhostGuestEpollHandler {
                     RequestSender::Backend,
                     &mut self.needs_reset,
                 )
-                .map_err(|e| EpollHelperError::HandleEvent(anyhow!(e)))?;
+                .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
                 self.backend_requests
                     .set_socket(socket)
-                    .map_err(|e| EpollHelperError::HandleEvent(anyhow!(e)))?;
+                    .map_err(|e| EpollHelperError::HandleEvent(e.into()))?;
             }
         }
         Ok(())
@@ -628,9 +627,9 @@ impl EpollHelperHandler for VhostGuestEpollHandler {
         event: &epoll::Event,
     ) -> result::Result<(), EpollHelperError> {
         if self.needs_reset {
-            return Err(EpollHelperError::HandleEvent(anyhow!(
-                "Needs reset, cannot handle events"
-            )));
+            return Err(EpollHelperError::HandleEvent(
+                "Needs reset, cannot handle events".into(),
+            ));
         }
         self.process_event(*event, helper)
             .inspect_err(|_| self.needs_reset = true)
@@ -1097,9 +1096,9 @@ impl Pausable for VhostGuest {
 
 impl Snapshottable for VhostGuest {
     fn snapshot(&mut self) -> Result<vm_migration::Snapshot, vm_migration::MigratableError> {
-        Err(vm_migration::MigratableError::Snapshot(anyhow!(
-            "Cannot snapshot vhost-guest"
-        )))
+        Err(vm_migration::MigratableError::Snapshot(
+            "Cannot snapshot vhost-guest".into(),
+        ))
     }
 }
 
@@ -1109,37 +1108,37 @@ impl Transportable for VhostGuest {
         _snapshot: &vm_migration::Snapshot,
         _destination_url: &str,
     ) -> Result<(), vm_migration::MigratableError> {
-        Err(vm_migration::MigratableError::MigrateSend(anyhow!(
-            "Cannot send vhost-guest"
-        )))
+        Err(vm_migration::MigratableError::MigrateSend(
+            "Cannot send vhost-guest".into(),
+        ))
     }
 
     fn recv(
         &self,
         _source_url: &str,
     ) -> Result<vm_migration::Snapshot, vm_migration::MigratableError> {
-        Err(vm_migration::MigratableError::MigrateReceive(anyhow!(
-            "Cannot receive vhost-guest"
-        )))
+        Err(vm_migration::MigratableError::MigrateReceive(
+            "Cannot receive vhost-guest".into(),
+        ))
     }
 }
 
 impl Migratable for VhostGuest {
     fn start_dirty_log(&mut self) -> Result<(), vm_migration::MigratableError> {
-        Err(vm_migration::MigratableError::StartDirtyLog(anyhow!(
-            "Cannot start vhost-guest dirty log"
-        )))
+        Err(vm_migration::MigratableError::StartDirtyLog(
+            "Cannot start vhost-guest dirty log".into(),
+        ))
     }
 
     fn notify_started_migration(&mut self) -> Result<(), vm_migration::MigratableError> {
-        Err(vm_migration::MigratableError::StartMigration(anyhow!(
-            "Cannot migrate vhost-guest"
-        )))
+        Err(vm_migration::MigratableError::StartMigration(
+            "Cannot migrate vhost-guest".into(),
+        ))
     }
 
     fn dirty_log(&mut self) -> Result<MemoryRangeTable, vm_migration::MigratableError> {
-        Err(vm_migration::MigratableError::DirtyLog(anyhow!(
-            "Cannot get vhost-guest dirty log"
-        )))
+        Err(vm_migration::MigratableError::DirtyLog(
+            "Cannot get vhost-guest dirty log".into(),
+        ))
     }
 }
