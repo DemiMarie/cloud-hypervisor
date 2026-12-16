@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::mem::{self, MaybeUninit};
 use std::os::unix::prelude::*;
+use std::sync::OnceLock;
 
 use thiserror::Error;
 use vmm_sys_util::eventfd::EventFd;
@@ -141,10 +142,23 @@ impl ProcRoot {
     }
 }
 
+static GLOBAL: OnceLock<io::Result<EventfdChecker>> = OnceLock::new();
+
 impl EventfdChecker {
     /// Create an [`EventfdChecker`].
     pub fn new() -> io::Result<Self> {
         Self::from_proc_root(ProcRoot::new()?)
+    }
+
+    /// The [`EventfdChecker`] of the process, or the error creating it.
+    ///
+    /// The first call opens `/proc`, so make it before Landlock can forbid
+    /// that.
+    pub fn global() -> io::Result<&'static Self> {
+        GLOBAL
+            .get_or_init(Self::new)
+            .as_ref()
+            .map_err(io::Error::other)
     }
 
     /// Create an [`EventfdChecker`] from a [`ProcRoot`].

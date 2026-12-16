@@ -26,6 +26,7 @@ clap = { workspace = true, features = [
 dhat = { workspace = true, optional = true }
 env_logger = { workspace = true, features = ["auto-color", "humantime"] }
 event_monitor = { path = "../event_monitor" }
+fd-utils = { path = "../fd-utils" }
 hypervisor = { path = "../hypervisor" }
 jiff = { workspace = true }
 libc = { workspace = true }

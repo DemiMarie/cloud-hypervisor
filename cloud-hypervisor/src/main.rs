@@ -16,6 +16,7 @@ use std::{cmp, env, io, num, process};
 
 use clap::{ArgAction, ArgGroup, Parser, ValueEnum};
 use event_monitor::event;
+use fd_utils::eventfd_checker::EventfdChecker;
 use libc::EFD_NONBLOCK;
 use log::{LevelFilter, error, info, warn};
 use option_parser::OptionParser;
@@ -761,6 +762,10 @@ fn start_vmm(
     } else {
         None
     };
+
+    // vhost-guest devices need /proc, which Landlock may forbid opening
+    // later.  They report the error, if any, when they are created.
+    let _ = EventfdChecker::global();
 
     if let Err(e) = expand_fdtable() {
         warn!("Error expanding FD table: {e}");

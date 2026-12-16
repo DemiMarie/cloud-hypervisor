@@ -101,6 +101,7 @@ use std::sync::{Arc, Mutex};
 
 use epoll::ControlOptions;
 use event_monitor::event;
+use fd_utils::eventfd_checker::EventfdChecker;
 use fd_utils::socket_util;
 use hypervisor::IoEventAddress;
 use log::{error, trace, warn};
@@ -671,6 +672,7 @@ pub struct VhostGuest {
     vm: Arc<dyn hypervisor::Vm + Send>,
     accept_evt: Arc<(EventFd, UnixListener)>,
     original_device_type_set: bool,
+    eventfd_checker: &'static EventfdChecker,
 }
 
 impl VhostGuest {
@@ -695,6 +697,7 @@ impl VhostGuest {
                 "Too many queues: {max_queues} > 255"
             )));
         }
+        let eventfd_checker = EventfdChecker::global()?;
         let listener = socket_util::fd_to_unixlistener(listener)?;
         listener.set_nonblocking(true)?;
         let accept_evt = Arc::new((
@@ -758,6 +761,7 @@ impl VhostGuest {
             ioeventfds,
             accept_evt,
             original_device_type_set: device_type != 0,
+            eventfd_checker,
         })
     }
 
@@ -907,6 +911,7 @@ impl VirtioDevice for VhostGuest {
                 Arc::clone(&self.ioeventfds),
                 self.max_queues,
                 vm,
+                self.eventfd_checker,
             ),
             backend_requests: BackendRequestQueuePair::new(backend_request_queue_pair),
             needs_reset: false,

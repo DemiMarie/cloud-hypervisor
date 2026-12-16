@@ -112,7 +112,7 @@ struct FrontendRequestQueuePairInternals {
     queues: u8,
     seen_log_mapping: Option<(u64, u64)>,
     seen_backend_req_socket: bool,
-    checker: eventfd_checker::EventfdChecker,
+    checker: &'static eventfd_checker::EventfdChecker,
     gpa_addresses: bool,
     protocol_features: VhostUserProtocolFeatures,
     vm: super::InternalVM,
@@ -635,12 +635,12 @@ impl FrontendRequestQueuePair {
         ioeventfds: Arc<Mutex<IoEventFds>>,
         queues: u8,
         vm: super::InternalVM,
+        checker: &'static eventfd_checker::EventfdChecker,
     ) -> Self {
         Self {
             queue_pair,
             internals: FrontendRequestQueuePairInternals {
-                checker: eventfd_checker::EventfdChecker::new()
-                    .expect("cannot create eventfd checker, you're out of resources"),
+                checker,
                 mapping,
                 ioeventfds,
                 queues,
